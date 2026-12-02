@@ -605,3 +605,70 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
           .unsafeRunSync() shouldBe None
       }
   }
+
+  // ---- meters of the answers the routes give themselves -----------------------------------------
+
+  private def meter(
+      reg: io.micrometer.core.instrument.simple.SimpleMeterRegistry,
+      route: String,
+      status: String
+  ): Double =
+    Option(
+      reg
+        .find("qod_data_edge_requests_total")
+        .tags("route", route, "format", "none", "status", status)
+        .counter()
+    ).fold(0.0)(_.count())
+
+  "the routes' own answers" should "be metered without a route, and a route's answer not at all" in {
+    val reg    = new io.micrometer.core.instrument.simple.SimpleMeterRegistry
+    val routes = new RestEdgeRoutes(
+      cfg().copy(corsAllowedOrigins = App),
+      canned,
+      metrics = new ai.starlake.quack.observability.metrics.RestEdgeInstruments(reg)
+    )
+    run(request("/data/v1/nope"), routes)._1.status.code shouldBe 404
+    run(request(RowsPath, Method.POST), routes)._1.status.code shouldBe 405
+    run(request(RowsPath, headers = List("Content-Length" -> "5")), routes)._1.status.code shouldBe
+      400
+    preflight(routes, App).status.code shouldBe 204
+    // A route's answers are the handlers' to meter (canned logic here meters nothing).
+    run(request(RowsPath), routes)._1.status.code shouldBe 200
+    run(request("/data/v1/tenant/acme/database/acme_lake/schemas"), routes)._1.status.code shouldBe
+      404
+    meter(reg, "none", "404") shouldBe 1.0
+    meter(reg, "none", "405") shouldBe 1.0
+    meter(reg, "none", "400") shouldBe 1.0
+    meter(reg, "preflight", "204") shouldBe 1.0
+    reg.find("qod_data_edge_requests_total").counters().size shouldBe 4
+    reg
+      .find("qod_data_edge_request_seconds")
+      .tags("route", "none")
+      .timer()
+      .count() shouldBe 3L
+    reg.find("qod_data_edge_rejections_total").counters().size shouldBe 0
+  }
+
+  it should "count the in-flight cap's 503 as an edge_busy rejection" in {
+    val reg             = new io.micrometer.core.instrument.simple.SimpleMeterRegistry
+    val (entered, gate) = (Deferred.unsafe[IO, Unit], Deferred.unsafe[IO, Unit])
+    val one             = new RestEdgeRoutes(
+      cfg(maxConcurrentRequests = 1),
+      List(RestEdgeEndpoints.readRows.serverLogic { case (t, _, _, _, req) =>
+        entered.complete(()).attempt *> gate.get *> IO.pure(ok(echo(t, req).noSpaces))
+      }),
+      metrics = new ai.starlake.quack.observability.metrics.RestEdgeInstruments(reg)
+    )
+    val app = one.routes.orNotFound
+    val busy =
+      (for
+        first <- app.run(request(RowsPath)).start
+        _     <- entered.get.timeout(5.seconds)
+        busy  <- app.run(request(RowsPath))
+        _     <- gate.complete(())
+        _     <- first.joinWithNever.timeout(5.seconds)
+      yield busy).unsafeRunSync()
+    busy.status.code shouldBe 503
+    meter(reg, "none", "503") shouldBe 1.0
+    reg.counter("qod_data_edge_rejections_total", "reason", "edge_busy").count() shouldBe 1.0
+  }

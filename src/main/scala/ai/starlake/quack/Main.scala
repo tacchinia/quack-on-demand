@@ -2023,6 +2023,10 @@ object Main extends IOApp with LazyLogging:
               java.util.concurrent.TimeUnit.SECONDS
             )
           )
+          // The edge's meters (qod_data_edge_*), on the same composite as the authorization and
+          // OPA meters, shared by the handlers (a route's answers) and the routes (the rest).
+          val restMetrics =
+            new ai.starlake.quack.observability.metrics.RestEdgeInstruments(metricsReg.composite)
           val handlers = new ai.starlake.quack.edge.rest.RestEdgeHandlers(
             restCfgResolved,
             sup,
@@ -2050,12 +2054,14 @@ object Main extends IOApp with LazyLogging:
               tenantId = t => sup.getTenant(t).map(_.id),
               providerFor = tenantOidcRegistry.forTenant,
               findUser = (t, u) => sup.findUserForLogin(t, u)
-            ).resolve
+            ).resolve,
+            metrics = restMetrics
           )
           new ai.starlake.quack.edge.rest.RestEdgeRoutes(
             restCfgResolved,
             ai.starlake.quack.edge.rest.RestEdgeRoutes.serverEndpoints(handlers),
-            pageBudget = pageBudget
+            pageBudget = pageBudget,
+            metrics = restMetrics
           )
         }
 
