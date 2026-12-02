@@ -56,17 +56,23 @@ enum RestBody:
   *
   * Several parties may register (the metering, anything holding a resource for the body): their
   * actions compose, in registration order, each run even when an earlier one fails, so a later
-  * registration never silently drops an earlier one.
+  * registration never silently drops an earlier one. One registered after the body was released
+  * runs at once instead: the producer's watchdog can fire before the answer is metered.
   */
 final class RestUnstarted:
-  private val hook = new java.util.concurrent.atomic.AtomicReference[IO[Unit]](IO.unit)
+  // Some(what to run) until fired, then None.
+  private val hook =
+    new java.util.concurrent.atomic.AtomicReference[Option[IO[Unit]]](Some(IO.unit))
 
-  /** Adds what a never-started body does when it is released, after what is already registered. */
-  def onRelease(action: IO[Unit]): Unit =
-    hook.updateAndGet(prev => prev.guarantee(action)): Unit
+  /** Adds what a never-started body does when it is released, after what is already registered;
+    * runs it now when the body was released already.
+    */
+  def onRelease(action: IO[Unit]): IO[Unit] = IO.defer {
+    if hook.getAndUpdate(_.map(_.guarantee(action))).isEmpty then action else IO.unit
+  }
 
   /** Runs the registered action; the producer calls it once, when it releases the body. */
-  def fire: IO[Unit] = IO.defer(hook.getAndSet(IO.unit))
+  def fire: IO[Unit] = IO.defer(hook.getAndSet(None).getOrElse(IO.unit))
 
 /** A 200: its headers (content type included) and its body. */
 final case class RestOk(headers: List[Header], content: RestBody):

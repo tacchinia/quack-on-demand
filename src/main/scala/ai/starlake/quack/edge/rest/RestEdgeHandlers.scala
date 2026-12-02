@@ -1214,8 +1214,8 @@ final class RestEdgeHandlers(
           case Resource.ExitCase.Succeeded => once(record)
           case _                           => aborted
         }
-        unstarted.onRelease(aborted)
-        IO.pure(Right(ok.copy(content = RestBody.Streamed(counted, trailers, unstarted))))
+        unstarted.onRelease(aborted) *>
+          IO.pure(Right(ok.copy(content = RestBody.Streamed(counted, trailers, unstarted))))
       case other => record.as(other)
 
   /** The negotiated format of a 200, from its content type; `none` for anything else. */
