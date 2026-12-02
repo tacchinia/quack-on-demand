@@ -217,6 +217,31 @@ class RestParquetWriterSpec extends AnyFlatSpec with Matchers:
     finally source.close()
   }
 
+  it should "tear the write down when the pipe's read end cannot be opened" in {
+    assumeAvailable()
+    // No descriptor left, say: the COPY is then blocked opening the write end, where neither a
+    // cancel nor an interrupt reaches it, and the teardown waits for it.
+    val source =
+      TestArrow.readerFor("SELECT range AS id, repeat('x', 200) AS pad FROM range(200000)")
+    try
+      val dir    = new java.util.concurrent.atomic.AtomicReference[java.nio.file.Path]()
+      val failed = cats.effect.IO.uncancelable { poll =>
+        RestParquetWriter.opening(
+          source,
+          200000,
+          Long.MaxValue,
+          cats.effect.IO.unit,
+          poll,
+          copyStarted = d => cats.effect.IO(dir.set(d)),
+          openPipe = _ => throw new java.io.IOException("too many open files")
+        )
+      }
+      val out = failed.attempt.timeout(20.seconds).unsafeRunSync()
+      out.left.toOption.map(_.getMessage) shouldBe Some("too many open files")
+      Files.exists(dir.get) shouldBe false
+    finally source.close()
+  }
+
   /** A source whose every batch fails, as a node that drops the connection. */
   private final class FailingReader(inner: ArrowReader)
       extends ArrowReader(TestArrow.sharedAllocator):

@@ -186,10 +186,11 @@ object RestParquetWriter extends LazyLogging:
       maxBytes: Long,
       kill: IO[Unit],
       poll: Poll[IO],
-      copyStarted: Path => IO[Unit] = _ => IO.unit
+      copyStarted: Path => IO[Unit] = _ => IO.unit,
+      openPipe: Path => InputStream = openForRead
   ): IO[RestParquetWriter] =
     IO(CappedArrowReader(reader, maxRows, maxBytes)).flatMap { capped =>
-      val parts  = new Parts(capped, kill)
+      val parts  = new Parts(capped, kill, openPipe)
       val opened =
         for
           // The first batch, pulled here: a node failing on it is an ordinary error response.
@@ -218,6 +219,14 @@ object RestParquetWriter extends LazyLogging:
         .adaptError { case _ if capped.cut => new CappedArrowReader.ByteCapReached }
     }
 
+  /** The pipe's read end. A channel, not a FileInputStream: closing it wakes a read blocked on it.
+    */
+  private def openForRead(pipe: Path): InputStream =
+    Channels.newInputStream(FileChannel.open(pipe, StandardOpenOption.READ))
+
+  /** How long [[Parts.teardown]] waits for a COPY it could not release from the pipe. */
+  private val StuckCopyWait = 30.seconds
+
   /** A `poll` that lets nothing through: the open stays uncancelable. */
   private val NoPoll: Poll[IO] = new Poll[IO]:
     def apply[A](fa: IO[A]): IO[A] = fa
@@ -242,7 +251,11 @@ object RestParquetWriter extends LazyLogging:
   /** Everything one write holds, filled in as the open proceeds, and the two ways out: [[abort]]
     * (through [[reads]]) forces what may block, [[teardown]] releases in order.
     */
-  private[rest] final class Parts(capped: CappedArrowReader, kill: IO[Unit]):
+  private[rest] final class Parts(
+      capped: CappedArrowReader,
+      kill: IO[Unit],
+      openPipe: Path => InputStream = openForRead
+  ):
     @volatile var dir: Path                                = null
     @volatile private var pipe: Path                       = null
     @volatile private var conn: DuckDBConnection           = null
@@ -294,8 +307,7 @@ object RestParquetWriter extends LazyLogging:
         c <- IO.interruptible(stmt.execute(sql): Unit).start
         _ <- IO { copy = c }
         o <- IO.blocking {
-          // A channel, not a FileInputStream: closing it wakes a read blocked on it.
-          in = Channels.newInputStream(FileChannel.open(pipe, StandardOpenOption.READ))
+          in = openPipe(pipe)
           inOpened.set(true)
         }.start
         _ <- IO { opener = o }
@@ -319,29 +331,70 @@ object RestParquetWriter extends LazyLogging:
 
     private def closeIn(): Unit = Option(in).foreach(s => Try(s.close()))
 
+    /** For a COPY whose pipe never got its read end (the opening failed: no descriptor left, say):
+      * it is blocked opening the write end, or will be, and neither a cancel nor an interrupt
+      * reaches that. The pipe is opened for reading AND writing, which never waits for the other
+      * end, and read to nowhere until the COPY has ended, so the COPY opens, writes and sees its
+      * cancel. None when even that open fails.
+      */
+    private def drainFor(c: Fiber[IO, Throwable, Unit]): IO[Boolean] =
+      IO.blocking(FileChannel.open(pipe, StandardOpenOption.READ, StandardOpenOption.WRITE))
+        .attempt
+        .flatMap {
+          case Left(_)   => IO.pure(false)
+          case Right(ch) =>
+            IO.blocking {
+              val buf = java.nio.ByteBuffer.allocate(ChunkBytes)
+              while ch.read(buf) >= 0 do buf.clear()
+            }.attempt
+              .start
+              .flatMap(d => c.join *> IO.blocking(Try(ch.close())) *> d.join)
+              .as(true)
+        }
+
+    /** Waits for the COPY to end; false when it cannot be made to (see [[drainFor]]). */
+    private def copyEnded: IO[Boolean] = Option(copy) match
+      case None                    => IO.pure(true)
+      case Some(c) if inOpened.get => c.join.as(true)
+      case Some(c)                 =>
+        drainFor(c).ifM(
+          IO.pure(true),
+          c.join.as(true).timeoutTo(StuckCopyWait, IO.pure(false))
+        )
+
     /** Once, in this order: the COPY is cancelled; once the pipe's read end is open (the COPY opens
       * the write end early, or its failure releases the opening) it closes, so a COPY blocked
       * writing to it fails; the COPY and the last read are waited for; then the statement, the
       * instance, the scan and the pipe go; the capped reader goes last, since DuckDB may scan it
-      * until the COPY has ended.
+      * until the COPY has ended. A COPY that cannot be made to end keeps what it may still use:
+      * leaked, and logged, rather than freed under it.
       */
     def teardown: IO[Unit] =
       IO(closed.compareAndSet(false, true)).ifM(
         for
-          _ <- IO.blocking(Option(stmt).foreach(s => Try(s.cancel())))
-          _ <- Option(opener).fold(IO.unit)(_.join.void)
-          _ <- IO.blocking(closeIn())
-          _ <- Option(copy).fold(IO.unit)(_.join.void)
-          _ <- reads.settled
-          _ <- IO.blocking {
-            closeIn()
-            Option(stmt).foreach(s => Try(s.close()))
-            Option(conn).foreach(c => Try(c.close()))
-            Option(stream).foreach(s => Try(s.close()))
-            Option(pipe).foreach(p => Try(Files.deleteIfExists(p)))
-            Option(dir).foreach(d => Try(Files.deleteIfExists(d)))
-            Try(capped.close())
-          }.void
+          _     <- IO.blocking(Option(stmt).foreach(s => Try(s.cancel())))
+          _     <- Option(opener).fold(IO.unit)(_.join.void)
+          _     <- IO.blocking(closeIn())
+          ended <- copyEnded
+          _     <- reads.settled
+          _     <-
+            if ended then
+              IO.blocking {
+                closeIn()
+                Option(stmt).foreach(s => Try(s.close()))
+                Option(conn).foreach(c => Try(c.close()))
+                Option(stream).foreach(s => Try(s.close()))
+                Option(pipe).foreach(p => Try(Files.deleteIfExists(p)))
+                Option(dir).foreach(d => Try(Files.deleteIfExists(d)))
+                Try(capped.close())
+              }.void
+            else
+              IO(
+                logger.error(
+                  "a Parquet write is stuck opening its pipe and could not be released; " +
+                    "its in-process DuckDB and its result are left open"
+                )
+              )
         yield (),
         IO.unit
       )

@@ -1,5 +1,6 @@
 package ai.starlake.quack.edge.rest
 
+import ai.starlake.quack.edge.adapter.RetainedBatches
 import org.apache.arrow.memory.BufferAllocator
 import org.apache.arrow.vector.dictionary.Dictionary
 import org.apache.arrow.vector.ipc.ArrowReader
@@ -194,9 +195,13 @@ final class CappedArrowReader private (
       // A read in progress releases the root itself when it returns.
       if readLock.synchronized(!reading) then release()
 
-  /** Once, with no read in progress. */
+  /** Once, with no read in progress. The source's batches, kept since [[CappedArrowReader.apply]],
+    * go back with the root: nothing here reads them any more.
+    */
   private def release(): Unit =
-    if released.compareAndSet(false, true) then out.close()
+    if released.compareAndSet(false, true) then
+      try out.close()
+      finally CappedArrowReader.giveBack(inner)
 
   /** Never called: `getVectorSchemaRoot` is overridden, so the base class never initialises. */
   override protected def readSchema(): Schema = out.getSchema
@@ -214,7 +219,23 @@ object CappedArrowReader:
     * the shared buffers can be accounted to; a result without a column cannot be streamed.
     */
   def apply(inner: ArrowReader, maxRows: Int, maxBytes: Long = Long.MaxValue): CappedArrowReader =
-    val alloc = inner.getVectorSchemaRoot.getFieldVectors.asScala.headOption
-      .map(_.getAllocator)
-      .getOrElse(throw new IllegalStateException("a result without columns cannot be streamed"))
-    new CappedArrowReader(inner, maxRows, maxBytes, alloc)
+    // The view slices `inner`'s root after each read, and its consumer reads `inner`'s
+    // dictionaries while it writes a batch: both outside `inner`'s own reads, so a close of
+    // `inner` from another thread (a forced read, a cancelled request) must not free them until
+    // the view itself is closed. That close still ends the reads at once.
+    inner match
+      case r: RetainedBatches => r.retainBatches()
+      case _                  => ()
+    try
+      val alloc = inner.getVectorSchemaRoot.getFieldVectors.asScala.headOption
+        .map(_.getAllocator)
+        .getOrElse(throw new IllegalStateException("a result without columns cannot be streamed"))
+      new CappedArrowReader(inner, maxRows, maxBytes, alloc)
+    catch
+      case t: Throwable =>
+        giveBack(inner)
+        throw t
+
+  private def giveBack(inner: ArrowReader): Unit = inner match
+    case r: RetainedBatches => r.releaseBatchesRetained()
+    case _                  => ()
