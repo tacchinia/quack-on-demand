@@ -516,14 +516,15 @@ private[adapter] final class ChainedQuackArrowReader(
     else false
 
   override def loadNextBatch(): Boolean =
+    // The end is final: the FETCH loop closed its last child on the way there, and reading that
+    // child again raises, so a consumer that asks once more is answered from here.
+    if exhausted.get() then return false
     val entered = readLock.synchronized {
       val open = !closed.get()
       if open then reading = true
       open
     }
-    if !entered then
-      if exhausted.get() then return false
-      throw new IllegalStateException("result closed before its end")
+    if !entered then throw new IllegalStateException("result closed before its end")
     val loaded =
       try
         val more = readNext()

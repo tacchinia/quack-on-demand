@@ -74,8 +74,9 @@ final class RestArrowWriter(reader: ArrowReader, maxRows: Int, maxBytes: Long = 
   private def finish(): Unit =
     if !ended then
       ended = true
-      // Settles `more` and `cut` when a cap was reached exactly at a batch boundary.
-      capped.loadNextBatch(): Unit
+      // `more` and `cut` are settled already: the read that answered false took the one look at
+      // what is left. The source is not read again, as a chained Quack reader that ended through
+      // a FETCH has closed its last child.
       writer.end()
 
   /** What the sink holds, handed out. Whatever it holds beyond the batches' bodies (dictionary

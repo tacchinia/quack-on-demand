@@ -15,7 +15,7 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 class ChainedQuackArrowReaderCloseSpec extends AnyFlatSpec with Matchers:
 
   /** A child whose read blocks on `gate`, counting its closes. */
-  private final class GatedChild(inner: ArrowReader, reading: CountDownLatch, gate: CountDownLatch)
+  private class GatedChild(inner: ArrowReader, reading: CountDownLatch, gate: CountDownLatch)
       extends ArrowReader(TestArrow.sharedAllocator):
     val closes                            = new AtomicInteger()
     override def loadNextBatch(): Boolean =
@@ -106,6 +106,28 @@ class ChainedQuackArrowReaderCloseSpec extends AnyFlatSpec with Matchers:
     chained.close()
     val e = the[IllegalStateException] thrownBy chained.loadNextBatch()
     e.getMessage should include("closed")
+  }
+
+  it should "answer its end again without reading its child again" in {
+    // The FETCH loop closes its last child before it answers the end, and a closed child raises
+    // when read: a consumer asking once more must be answered from the reader itself.
+    val reads = new AtomicInteger()
+    val child = new GatedChild(
+      TestArrow.readerFor("SELECT 1 AS x"),
+      new CountDownLatch(1),
+      new CountDownLatch(0)
+    ):
+      override def loadNextBatch(): Boolean =
+        reads.incrementAndGet()
+        super.loadNextBatch()
+    val chained =
+      new ChainedQuackArrowReader(TestArrow.sharedAllocator, child, () => fail(), () => (), false)
+    chained.loadNextBatch() shouldBe true
+    chained.loadNextBatch() shouldBe false
+    val before = reads.get
+    chained.loadNextBatch() shouldBe false
+    reads.get shouldBe before
+    chained.close()
   }
 
   it should "still end cleanly when read after a close that came after its end" in {
