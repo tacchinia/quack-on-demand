@@ -1,6 +1,7 @@
 package ai.starlake.quack.edge.rest
 
 import ai.starlake.quack.RestEdgeConfig
+import ai.starlake.quack.observability.metrics.RestEdgeInstruments
 import ai.starlake.quack.ondemand.api.ErrorResponse
 import ai.starlake.quack.ondemand.api.Dtos.given
 import cats.data.{Kleisli, OptionT}
@@ -49,7 +50,10 @@ import java.util.UUID
   *     connection without the terminating chunk, so a client never reads a cut stream as whole;
   *   - CORS ([[RestCors]]), when origins are configured: the `OPTIONS` preflight, answered here
   *     ahead of the gates and the in-flight cap, and the CORS headers on every response the edge
-  *     gives, errors included. Nothing outside `/data/` ever carries them.
+  *     gives, errors included. Nothing outside `/data/` ever carries them;
+  *   - the metering ([[RestEdgeInstruments]]) of what is answered here without a route: a
+  *     preflight, a gate's refusal, the in-flight cap's 503 (also a rejection, `edge_busy`), an
+  *     unknown path's 404 and an escaped error's 500. A route's answer is the handlers' to meter.
   *
   * Credentials are the handlers' ([[RestAuth]]): a PAT in `Authorization` only. The manager's
   * session cookie, static API key and Basic auth are never read here.
@@ -59,10 +63,15 @@ final class RestEdgeRoutes(
     endpoints: List[ServerEndpoint[RestEdgeEndpoints.Caps, IO]],
     newRequestId: () => String = () => UUID.randomUUID().toString,
     /** The handlers' page budget: a request's share is given back once its response is written. */
-    pageBudget: RestPageBudget = RestPageBudget.Unbounded
+    pageBudget: RestPageBudget = RestPageBudget.Unbounded,
+    /** The edge's Prometheus meters, shared with the handlers: the routes meter their own answers,
+      * and this class only what it answers without a route, so no answer is counted twice.
+      */
+    metrics: RestEdgeInstruments = RestEdgeInstruments.noop
 ) extends LazyLogging:
 
   import RestEdgeRoutes.*
+  import RestEdgeInstruments.{NoFormat, NoRoute, Preflight}
 
   private val tapirRoutes: HttpRoutes[IO] = Http4sServerInterpreter[IO]().toRoutes(endpoints)
 
@@ -99,8 +108,24 @@ final class RestEdgeRoutes(
       .withEntity(ErrorResponse(code, message).asJson.noSpaces)
       .withContentType(`Content-Type`(MediaType.application.json))
 
-  private val notFound: HttpRoutes[IO] =
-    Kleisli(_ => OptionT.pure[IO](error(Status.NotFound, "not_found", "not found")))
+  /** The 404 of a path no route serves, metered as an answer without a route. */
+  private def notFound(started: Long): HttpRoutes[IO] =
+    Kleisli(_ =>
+      OptionT.liftF(
+        answeredHere(error(Status.NotFound, "not_found", "not found"), started, NoRoute)
+      )
+    )
+
+  /** Meters an answer the edge gave without reaching a route (a route meters its own): `route` is
+    * `preflight` for a CORS preflight, else `none`; the in-flight cap's 503 also as a rejection.
+    */
+  private def answeredHere(resp: Response[IO], started: Long, route: String): IO[Response[IO]] =
+    IO.monotonic.map { now =>
+      if resp.status == Status.ServiceUnavailable then
+        metrics.rejection(RestEdgeInstruments.Rejection.EdgeBusy)
+      metrics.request(route, NoFormat, resp.status.code, now.toNanos - started)
+      resp
+    }
 
   /** Before any route: a response when the request is refused, else None. */
   private def gate(req: Request[IO]): Option[Response[IO]] =
@@ -127,6 +152,9 @@ final class RestEdgeRoutes(
     * error is a decorated 500.
     */
   private def serve(req0: Request[IO]): IO[Response[IO]] =
+    IO.monotonic.flatMap(started => serve(req0, started.toNanos))
+
+  private def serve(req0: Request[IO], started: Long): IO[Response[IO]] =
     val rid      = newRequestId()
     val trailers = new RestTrailers
     val accept   = req0.headers.get(ci"Accept").map(_.toList.map(_.value).mkString(","))
@@ -141,18 +169,19 @@ final class RestEdgeRoutes(
     // nothing and carries no credential.
     val pre      = preflight(req, origin)
     val answered = pre match
-      case Some(p) => IO.pure(decorate(p, rid))
+      case Some(p) => answeredHere(decorate(p, rid), started, Preflight)
       case None    =>
         gate(req) match
-          case Some(refused) => IO.pure(decorate(refused, rid))
+          case Some(refused) => answeredHere(decorate(refused, rid), started, NoRoute)
           case None          =>
             // The permit covers computing the response, never writing it: a body a broken
             // connection never pulls would otherwise hold its permit for good. A streamed body's
             // first bytes are pulled by the handler, so they are inside it.
             IO.uncancelable { poll =>
               inFlight.tryAcquire.flatMap {
-                case false => IO.pure(decorate(busy, rid))
-                case true  => poll(respond(req, rid, trailers)).guarantee(inFlight.release)
+                case false => answeredHere(decorate(busy, rid), started, NoRoute)
+                case true  =>
+                  poll(respond(req, rid, trailers, started)).guarantee(inFlight.release)
               }
             }
     answered.map(withCors(_, origin, isPreflight = pre.isDefined))
@@ -218,12 +247,21 @@ final class RestEdgeRoutes(
       )
     )
 
-  private def respond(req: Request[IO], rid: String, trailers: RestTrailers): IO[Response[IO]] =
-    (tapirRoutes <+> notFound).orNotFound
+  private def respond(
+      req: Request[IO],
+      rid: String,
+      trailers: RestTrailers,
+      started: Long
+  ): IO[Response[IO]] =
+    (tapirRoutes <+> notFound(started)).orNotFound
       .run(req)
-      .handleError { t =>
+      .handleErrorWith { t =>
         logger.warn(s"rest [$rid] unhandled failure: ${t.getClass.getName}")
-        error(Status.InternalServerError, "upstream_error", s"upstream error (request id $rid)")
+        answeredHere(
+          error(Status.InternalServerError, "upstream_error", s"upstream error (request id $rid)"),
+          started,
+          NoRoute
+        )
       }
       .map { resp =>
         // At most one TLS record per chunk (slices of the body, no copy): see WriteChunkBytes. A

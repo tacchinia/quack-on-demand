@@ -15,6 +15,7 @@ import ai.starlake.quack.model.{
   TenantDb,
   TenantDbKind
 }
+import ai.starlake.quack.observability.metrics.RestEdgeInstruments
 import ai.starlake.quack.ondemand.PoolSupervisor
 import ai.starlake.quack.ondemand.api.{CatalogPreviewHandlers, ErrorResponse, ExecCaller}
 import ai.starlake.quack.ondemand.auth.{PatPrincipal, SessionScope, TokenRestriction}
@@ -276,7 +277,8 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
       catalog: DuckLakeCatalogReader = reader,
       pageBudget: RestPageBudget = RestPageBudget.Unbounded,
       oidc: Map[(String, String), RestPrincipal] = Map.empty,
-      parquet: Boolean = true
+      parquet: Boolean = true,
+      metrics: RestEdgeInstruments = RestEdgeInstruments.noop
   ): Fixture =
     val calls                           = ListBuffer.empty[Call]
     val pats: Map[String, PatPrincipal] = Map(
@@ -304,7 +306,8 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
         stmtTimeout = stmtTimeout,
         pageBudget = pageBudget,
         resolveOidc = (t, jwt) => oidc.get((t, jwt)),
-        parquetAvailable = parquet
+        parquetAvailable = parquet,
+        metrics = metrics
       ),
       calls
     )
@@ -1947,4 +1950,118 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     ms should be < 3500L
     fx.closes.get shouldBe 2
     awaitDirs(before)
+  }
+
+  // ---- Prometheus meters ------------------------------------------------------------------------
+
+  private def meters() = new io.micrometer.core.instrument.simple.SimpleMeterRegistry
+
+  private def count(reg: io.micrometer.core.instrument.simple.SimpleMeterRegistry, tags: String*) =
+    Option(reg.find("qod_data_edge_requests_total").tags(tags*).counter()).fold(0.0)(_.count())
+
+  private def aborts(reg: io.micrometer.core.instrument.simple.SimpleMeterRegistry, format: String) =
+    Option(
+      reg.find("qod_data_edge_stream_aborts_total").tags("route", "rows", "format", format).counter()
+    ).fold(0.0)(_.count())
+
+  private def rejections(
+      reg: io.micrometer.core.instrument.simple.SimpleMeterRegistry,
+      reason: String
+  ) =
+    Option(reg.find("qod_data_edge_rejections_total").tags("reason", reason).counter())
+      .fold(0.0)(_.count())
+
+  "the meters" should "count answers by route template, format and status, never by path" in {
+    val reg = meters()
+    val fx  = fixture(metrics = new RestEdgeInstruments(reg))
+    okOf(rows(fx, "customer"))
+    okOf(rows(fx, "customer", "format=csv"))
+    errOf(rows(fx, "ghost"))
+    errOf(fx.handlers.rows("acme", "acme_lake", "main", "c1", req(auth = List("Bearer nope"))).unsafeRunSync())
+    okOf(fx.handlers.schemas("acme", "acme_lake", req()).unsafeRunSync())
+    count(reg, "route", "rows", "format", "json", "status", "200") shouldBe 1.0
+    count(reg, "route", "rows", "format", "csv", "status", "200") shouldBe 1.0
+    count(reg, "route", "rows", "format", "none", "status", "404") shouldBe 1.0
+    count(reg, "route", "rows", "format", "none", "status", "401") shouldBe 1.0
+    count(reg, "route", "schemas", "format", "json", "status", "200") shouldBe 1.0
+    reg.get("qod_data_edge_request_seconds").tags("route", "rows").timers().size should be > 0
+    // Only template names and fixed vocabularies ever become label values.
+    val tags = reg.getMeters.toArray.toList
+      .map(_.asInstanceOf[io.micrometer.core.instrument.Meter].getId)
+      .flatMap(_.getTags.toArray.toList.map(_.asInstanceOf[io.micrometer.core.instrument.Tag]))
+    tags.filter(_.getKey == "route").map(_.getValue).toSet should contain only ("rows", "schemas")
+    // `le` is the duration's fixed buckets, as a simple registry shows them.
+    tags.map(_.getKey).toSet should contain only ("route", "format", "status", "le")
+  }
+
+  it should "count the page budget's 503 as an edge_busy rejection, metered once" in {
+    val reg    = meters()
+    val budget = RestPageBudget.forHeap(1024L * 1024, 10L * 1024 * 1024, 1.minute)
+    budget.reserve("other", 1.second).unsafeRunSync() shouldBe true
+    val fx = fixture(pageBudget = budget, metrics = new RestEdgeInstruments(reg))
+    errOf(rows(fx, "customer"))._3.error shouldBe "edge_busy"
+    rejections(reg, "edge_busy") shouldBe 1.0
+    count(reg, "route", "rows", "format", "none", "status", "503") shouldBe 1.0
+    budget.release("other").unsafeRunSync()
+  }
+
+  it should "time a streamed answer when its body ends, and count an aborted one" in {
+    val reg = meters()
+    val fx  = fixture(metrics = new RestEdgeInstruments(reg))
+    val s   = streamedOf(okOf(rows(fx, "customer", "format=arrow")))
+    count(reg, "route", "rows", "format", "arrow", "status", "200") shouldBe 0.0
+    drain(s)
+    count(reg, "route", "rows", "format", "arrow", "status", "200") shouldBe 1.0
+    aborts(reg, "arrow") shouldBe 0.0
+    val broken = fixture(metrics = new RestEdgeInstruments(reg), respond = Some(failing(1)))
+    val b      = streamedOf(okOf(rows(broken, "customer", "format=arrow&limit=2500")))
+    b.bytes.compile.drain.attempt.unsafeRunSync().isLeft shouldBe true
+    aborts(reg, "arrow") shouldBe 1.0
+    count(reg, "route", "rows", "format", "arrow", "status", "200") shouldBe 2.0
+  }
+
+  it should "count a body its client abandons mid-way as an abort, once" in {
+    val reg = meters()
+    val fx  = fixture(metrics = new RestEdgeInstruments(reg), dataRows = 3000)
+    val s   = streamedOf(okOf(rows(fx, "customer", "format=arrow&limit=3000")))
+    // The client goes away mid-body: the server cancels the stream, which did not fail.
+    val reading =
+      s.bytes.chunks.evalMap(_ => IO.sleep(1.second)).compile.drain.start.unsafeRunSync()
+    Thread.sleep(300)
+    reading.cancel.unsafeRunSync()
+    aborts(reg, "arrow") shouldBe 1.0
+    count(reg, "route", "rows", "format", "arrow", "status", "200") shouldBe 1.0
+    awaitClosed(fx, 2)
+  }
+
+  it should "meter a body that is never started once it is released, and only then" in {
+    val reg = meters()
+    val fx  = fixture(cfg = baseCfg.copy(maxStreamSec = 1), metrics = new RestEdgeInstruments(reg))
+    val s   = streamedOf(okOf(rows(fx, "customer", "format=arrow")))
+    count(reg, "route", "rows", "format", "arrow", "status", "200") shouldBe 0.0
+    awaitClosed(fx, 2)
+    val until = System.nanoTime() + 5.seconds.toNanos
+    while aborts(reg, "arrow") == 0.0 && System.nanoTime() < until do Thread.sleep(5)
+    count(reg, "route", "rows", "format", "arrow", "status", "200") shouldBe 1.0
+    aborts(reg, "arrow") shouldBe 1.0
+    // Started after its release, the body fails at once; that is the same answer, not a second.
+    s.bytes.compile.drain.attempt.unsafeRunSync().isLeft shouldBe true
+    count(reg, "route", "rows", "format", "arrow", "status", "200") shouldBe 1.0
+    aborts(reg, "arrow") shouldBe 1.0
+  }
+
+  it should "count a Parquet body over its cap as a parquet_cap rejection" in {
+    assumeParquet()
+    val reg   = meters()
+    val fx    = fixture(
+      cfg = baseCfg.copy(maxConcurrentParquet = 1),
+      metrics = new RestEdgeInstruments(reg)
+    )
+    val first = streamedOf(okOf(rows(fx, "customer", "format=parquet")))
+    errOf(parquetAs(fx, CarolToken))._3.error shouldBe "too_many_requests"
+    rejections(reg, "parquet_cap") shouldBe 1.0
+    rejections(reg, "user_cap") shouldBe 0.0
+    count(reg, "route", "rows", "format", "none", "status", "429") shouldBe 1.0
+    drain(first)
+    count(reg, "route", "rows", "format", "parquet", "status", "200") shouldBe 1.0
   }

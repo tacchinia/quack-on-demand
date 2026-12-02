@@ -16,6 +16,7 @@ import ai.starlake.quack.ondemand.api.{
 import ai.starlake.quack.ondemand.auth.PatPrincipal
 import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader
 import ai.starlake.quack.ondemand.rbac.HandshakeDenial
+import ai.starlake.quack.observability.metrics.RestEdgeInstruments
 import cats.data.EitherT
 import cats.effect.{Fiber, IO, Outcome, Poll, Resource}
 import com.typesafe.scalalogging.LazyLogging
@@ -118,6 +119,9 @@ object RestEdgeHandlers:
     * anything else rather than ignore it.
     */
   enum Route(val template: String, val params: Option[Set[String]]):
+    /** The route's name in metric labels: one per template, never a concrete path. */
+    def metric: String = toString.toLowerCase(java.util.Locale.ROOT)
+
     case Schemas
         extends Route(
           "/data/v1/tenant/{tenant}/database/{tenantDb}/schemas",
@@ -202,7 +206,11 @@ final class RestEdgeHandlers(
       */
     resolveOidc: (String, String) => Option[RestPrincipal] = RestAuth.NoOidc,
     /** Whether `/rows` offers Parquet; the host probe in production, a seam in specs. */
-    parquetAvailable: => Boolean = RestParquetWriter.available
+    parquetAvailable: => Boolean = RestParquetWriter.available,
+    /** The edge's Prometheus meters, shared with [[RestEdgeRoutes]], which records only what it
+      * answers without a route.
+      */
+    metrics: RestEdgeInstruments = RestEdgeInstruments.noop
 ) extends LazyLogging:
 
   import RestEdgeHandlers.*
@@ -348,7 +356,12 @@ final class RestEdgeHandlers(
         // A streamed page reserves the same worst case as a buffered one: its body holds at most
         // twice the response byte cap (CappedArrowReader), for as long as it is being written.
         room <- io(pageBudget.reserve(req.requestId, timeoutFor(t.caller)))
-        _    <- if room then lift(Right(())) else fail(RestError.Busy)
+        _    <-
+          if room then lift(Right(()))
+          else
+            EitherT.left(
+              IO(metrics.rejection(RestEdgeInstruments.Rejection.EdgeBusy)).as(RestError.Busy)
+            )
         page <- holdingPage(req.requestId) {
           for
             before <- io(latestSnapshot(tenant, t.td, req.requestId))
@@ -357,7 +370,11 @@ final class RestEdgeHandlers(
             deadline <- io(IO(Deadline.now + timeoutFor(t.caller)))
             // A Parquet body's slot is taken before the data statement, never across the probe or
             // a resume: a request over the cap costs the node nothing.
-            out <- holding(if f == RestFormat.Parquet then Some(parquetLimiter) else None, p) { pq =>
+            out <- holding(
+              if f == RestFormat.Parquet then Some(parquetLimiter) else None,
+              p,
+              RestEdgeInstruments.Rejection.ParquetCap
+            ) { pq =>
               execute(
                 t.copy(caller = pinnedCaller),
                 sql,
@@ -419,9 +436,13 @@ final class RestEdgeHandlers(
     * reached. The request's own share of the slot is released when `body` ends, however it ends:
     * the slot is taken and its release registered with no cancellation point in between. Whoever
     * keeps the slot past `body` (a streamed body) retains a share of its own. With no limiter,
-    * under a hold of nothing.
+    * under a hold of nothing. A refusal is counted as a rejection for `reason`.
     */
-  private def holding[A](limiter: Option[UserLimiter], p: RestPrincipal)(
+  private def holding[A](
+      limiter: Option[UserLimiter],
+      p: RestPrincipal,
+      reason: RestEdgeInstruments.Rejection
+  )(
       body: UserLimiter.Hold => Step[A]
   ): Step[A] =
     limiter match
@@ -430,7 +451,8 @@ final class RestEdgeHandlers(
         EitherT(
           IO.uncancelable { poll =>
             IO(l.tryAcquire(userKey(p))).flatMap {
-              case None       => IO.pure(Left(RestError.TooManyRequests))
+              case None =>
+                IO(metrics.rejection(reason)).as(Left(RestError.TooManyRequests))
               case Some(slot) => poll(body(slot).value).guarantee(IO(slot.release()))
             }
           }
@@ -1021,22 +1043,60 @@ final class RestEdgeHandlers(
       logger.debug(s"rest [$rid] upstream failure: ${other.reason}")
       RestError.UpstreamError
 
-  /** Runs one route, turns its outcome into the boundary shape and writes the access log line: the
+  /** Runs one route, turns its outcome into the boundary shape, writes the access log line (the
     * route TEMPLATE and the sanitised parameter NAMES, never a value, since filter values are often
-    * personal data.
+    * personal data) and meters the answer ([[measured]]).
     */
   private def respond(route: Route, req: RestRequest)(step: Step[RestOk]): Out =
-    step.value.attempt.map { outcome =>
-      val result = outcome match
-        case Right(Right(ok)) => Right(ok)
-        case Right(Left(e))   => Left(failure(e, req.requestId))
-        case Left(t)          =>
-          logger.warn(s"rest [${req.requestId}] ${route.template} failed: ${t.getClass.getName}")
-          Left(failure(RestError.UpstreamError, req.requestId))
-      val status = result.fold(_._1.code, _ => 200)
-      logger.info(
-        s"rest [${req.requestId}] GET ${route.template} params=[${paramNames(req.rawQuery)}] " +
-          s"-> $status"
-      )
-      result
+    IO.monotonic.flatMap { started =>
+      step.value.attempt.flatMap { outcome =>
+        val result = outcome match
+          case Right(Right(ok)) => Right(ok)
+          case Right(Left(e))   => Left(failure(e, req.requestId))
+          case Left(t)          =>
+            logger.warn(s"rest [${req.requestId}] ${route.template} failed: ${t.getClass.getName}")
+            Left(failure(RestError.UpstreamError, req.requestId))
+        val status = result.fold(_._1.code, _ => 200)
+        logger.info(
+          s"rest [${req.requestId}] GET ${route.template} params=[${paramNames(req.rawQuery)}] " +
+            s"-> $status"
+        )
+        measured(route, started, status, result)
+      }
     }
+
+  /** Records the answer in the edge's meters, once: at once for a buffered body or an error, and
+    * when the body ends for a streamed one, whose time includes the stream. A streamed body that
+    * fails, that its client abandons mid-way (the server cancels it), or that is released without
+    * ever starting ([[RestUnstarted]]: Ember never pulled it) also counts as a stream abort.
+    */
+  private def measured(
+      route: Route,
+      started: FiniteDuration,
+      status: Int,
+      result: Either[Failure, RestOk]
+  ): IO[Either[Failure, RestOk]] =
+    val format = result.toOption.fold(RestEdgeInstruments.NoFormat)(ok => formatName(ok.headers))
+    def record = IO.monotonic.map(now =>
+      metrics.request(route.metric, format, status, (now - started).toNanos)
+    )
+    result match
+      case Right(ok @ RestOk(_, RestBody.Streamed(bytes, trailers, unstarted))) =>
+        // One answer, metered once: a body released unstarted fails if Ember starts it after all.
+        val metered            = new AtomicBoolean(false)
+        def once(io: IO[Unit]) = IO(metered.compareAndSet(false, true)).ifM(io, IO.unit)
+        val aborted            = once(IO(metrics.streamAborted(route.metric, format)) *> record)
+        val counted            = bytes.onFinalizeCase {
+          case Resource.ExitCase.Succeeded => once(record)
+          case _                           => aborted
+        }
+        unstarted.onRelease(aborted)
+        IO.pure(Right(ok.copy(content = RestBody.Streamed(counted, trailers, unstarted))))
+      case other => record.as(other)
+
+  /** The negotiated format of a 200, from its content type; `none` for anything else. */
+  private def formatName(headers: List[Header]): String =
+    headers
+      .find(_.name.equalsIgnoreCase("Content-Type"))
+      .flatMap(h => RestFormat.values.find(_.contentType == h.value))
+      .fold(RestEdgeInstruments.NoFormat)(_.toString.toLowerCase(java.util.Locale.ROOT))
