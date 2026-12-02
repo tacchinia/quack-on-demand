@@ -158,3 +158,60 @@ class CappedArrowReaderSpec extends AnyFlatSpec with Matchers:
     source.loadNextBatch() shouldBe true
     source.close()
   }
+
+  it should "fail, never end cleanly or hand out a prefetched batch, once closed before its end" in {
+    val source = PureArrow.reader(3000)
+    val capped = CappedArrowReader(source, 10000)
+    try
+      capped.prefetch() shouldBe true
+      capped.close()
+      // The prefetched batch's root is gone, and the rows left must not read as the end.
+      an[IllegalStateException] should be thrownBy capped.loadNextBatch()
+      an[IllegalStateException] should be thrownBy capped.loadNextBatch()
+    finally source.close()
+  }
+
+  it should "still end cleanly when closed after its end" in {
+    val source = PureArrow.reader(10)
+    val capped = CappedArrowReader(source, 100)
+    try
+      capped.loadNextBatch() shouldBe true
+      capped.loadNextBatch() shouldBe false
+      capped.close()
+      capped.loadNextBatch() shouldBe false
+    finally source.close()
+  }
+
+  it should "leave its root to a read in progress when closed from another thread" in {
+    val gate    = new java.util.concurrent.CountDownLatch(1)
+    val reading = new java.util.concurrent.CountDownLatch(1)
+    val base    = PureArrow.reader(10)
+    // A source whose read blocks until the close has happened.
+    val source = new org.apache.arrow.vector.ipc.ArrowReader(PureArrow.allocator):
+      override def loadNextBatch(): Boolean =
+        reading.countDown()
+        gate.await(10, java.util.concurrent.TimeUnit.SECONDS)
+        base.loadNextBatch()
+      override def getVectorSchemaRoot()             = base.getVectorSchemaRoot
+      override def bytesRead(): Long                 = 0L
+      override protected def closeReadSource(): Unit = base.close()
+      override protected def readSchema()            = base.getVectorSchemaRoot.getSchema
+    val capped  = CappedArrowReader(source, 100)
+    val outcome = new java.util.concurrent.atomic.AtomicReference[Either[Throwable, Boolean]]()
+    val t       = new Thread(() =>
+      outcome.set(
+        try Right(capped.loadNextBatch())
+        catch case e: Throwable => Left(e)
+      )
+    )
+    t.start()
+    try
+      reading.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+      capped.close()
+      gate.countDown()
+      t.join(5000)
+      // The read loaded into a root nobody released under it, then failed instead of handing it out.
+      outcome.get.left.map(_.getClass) shouldBe Left(classOf[IllegalStateException])
+      capped.getVectorSchemaRoot.getFieldVectors.get(0).getValueCount shouldBe 0
+    finally base.close()
+  }
