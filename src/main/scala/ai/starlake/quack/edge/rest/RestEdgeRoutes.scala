@@ -48,7 +48,8 @@ import java.util.UUID
   *   - a page's share of [[RestPageBudget]], given back once its body has been written (a streamed
   *     body's, once it has ended or been aborted);
   *   - the body written in slices of at most [[RestEdgeRoutes.WriteChunkBytes]]: a buffered page
-  *     with its `Content-Length`, a streamed one (Arrow IPC) chunked, with no `Content-Length`;
+  *     with its `Content-Length`, a streamed one (Arrow IPC, Parquet) chunked, with no
+  *     `Content-Length`;
   *   - the trailer fields of a streamed answer, which Tapir cannot express: the route leaves them
   *     in the request's [[RestTrailers]] slot and they are attached here, written by Ember after
   *     the last chunk. A streamed body that fails after its first byte makes Ember drop the
@@ -61,8 +62,9 @@ import java.util.UUID
   *     blocked client's 429 (also a rejection, `auth_failures`), an unknown path's 404 and an
   *     escaped error's 500. A route's answer is the handlers' to meter.
   *
-  * Credentials are the handlers' ([[RestAuth]]): a PAT in `Authorization` only. The manager's
-  * session cookie, static API key and Basic auth are never read here.
+  * Credentials are the handlers' ([[RestAuth]]): a PAT, or a JWT of the path tenant's own OIDC
+  * provider, in `Authorization` only. The manager's session cookie, static API key and Basic auth
+  * are never read here.
   */
 final class RestEdgeRoutes(
     cfg: RestEdgeConfig,

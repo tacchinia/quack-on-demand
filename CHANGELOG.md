@@ -13,7 +13,79 @@
 - **Restart every node after upgrading.** The nested-schema refusals and the remote path rule below
   apply only to a node started by this release.
 
+- **The REST data edge now answers 429 on its own.** A client that fails authentication more than
+  20 times within 60 s is refused for 5 minutes (`429 too_many_auth_failures`, valid tokens
+  included), and each user holds at most 4 requests in flight across all their tokens
+  (`429 too_many_requests`). Behind a reverse proxy or load balancer, set
+  `QOD_DATA_EDGE_TRUSTED_PROXIES` (Helm: `dataEdge.trustedProxies`) to its CIDRs and have it send
+  `X-Forwarded-For`: until then the edge sees every client as the proxy, so one client's bad
+  tokens block all of them. A client that runs more than 4 requests at once needs
+  `QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER` raised. Blocks are audited as the new action
+  `auth.rest.throttled` (origin `rest-data`). A JWT bearer on the edge used to be a `401`; a JWT of
+  the path tenant's own OIDC provider is now accepted (starlake-ai/qod#120).
+
 ### Added
+
+- **The REST data edge accepts the tenant's own OIDC tokens** (starlake-ai/qod#120, slice 2).
+  Besides a PAT, `Authorization: Bearer` on `/data/v1` takes a JWT of the PATH tenant's own OIDC
+  provider (`qod tenant set-auth`): an ID token, or an access token whose audience is the tenant's
+  client id, verified by that tenant's provider alone (issuer, audience, signature, expiry; the
+  manager-wide providers are never asked, and a tenant without a provider of its own answers
+  `401`). The token must carry `exp` and name a user a row may bind (a name taken from an `email`
+  claim counts only when the provider marks it verified), and that user must exist and be enabled
+  in the tenant; a tenant-less superuser row of that name is never matched. Its role and group
+  claims widen the user's grants by name, as a FlightSQL bearer's do, and it carries no token
+  restriction. A bearer starting `qod_pat_` is always read as a PAT, and an unsigned JWT is never
+  verified. The OpenAPI document gains the `restEdgeOidc` scheme next to `restEdgePat`.
+
+- **`/rows` streams Arrow IPC and Parquet** (starlake-ai/qod#120, slice 2). `format=arrow`
+  (`application/vnd.apache.arrow.stream`) and `format=parquet` (`application/vnd.apache.parquet`,
+  not offered on a Windows manager) are written as the node delivers its batches, chunked, with
+  bounded memory; the listings and the table detail stay JSON or CSV (`406` otherwise). A streamed
+  answer carries `X-QoD-Limit` up front, the effective row limit (a page holding that many rows may
+  continue: ask again with `offset`), and `Content-Range` / `X-QoD-Truncated` as HTTP trailers,
+  which many clients and proxies drop. A stream that reaches `QOD_DATA_EDGE_MAX_RESPONSE_BYTES` with
+  rows left is aborted (no terminating chunk), never ended as a whole page; a page over the cap
+  before its first byte is `400 invalid_parameter` on `limit`. `QOD_DATA_EDGE_MAX_STREAM_SEC` (600 s,
+  at least `QOD_DATA_EDGE_STMT_TIMEOUT_SEC`) bounds a streamed answer from its result's arrival: a
+  first batch still missing then is a `504`, a body still being written is aborted. Parquet is
+  written by an in-process DuckDB (64 MB outside the heap, external access off) into a pipe, at
+  most `QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET` (2) at once and one per user (`429
+  too_many_requests`). A streamed page holds the same share of the page budget as a buffered one
+  until its body ends.
+
+- **CORS on the REST data edge** (starlake-ai/qod#120, slice 2). `QOD_DATA_EDGE_CORS_ALLOWED_ORIGINS`
+  (exact `scheme://host[:port]` origins or `*`; empty, the default, keeps CORS off) answers
+  browser preflights (`204`, `GET` with `Authorization` and `Accept`) and adds
+  `Access-Control-Allow-Origin`, the exposed headers (`X-QoD-Snapshot`, `X-QoD-Truncated`,
+  `X-QoD-Limit`, `Content-Range`, `X-Request-Id`, `Retry-After`) and `Vary: Origin` to every edge
+  answer, errors included. Credentials are never allowed. Only `/data/` answers carry CORS
+  headers; the admin API, `/mcp` and the console are untouched. Boot refuses a malformed origin or
+  `*` mixed with origins.
+
+- **Prometheus meters for the REST data edge** (starlake-ai/qod#120, slice 2):
+  `qod_data_edge_requests_total{route,format,status}`, `qod_data_edge_request_seconds{route,format}`
+  (to the end of a streamed body), `qod_data_edge_rejections_total{reason}` (`edge_busy`,
+  `auth_failures`, `user_cap`, `parquet_cap`) and `qod_data_edge_stream_aborts_total{route,format}`,
+  every label from a fixed vocabulary (no tenant, path or principal).
+
+- **A failed-authentication throttle and a per-user cap on the REST data edge** (starlake-ai/qod#120,
+  slice 2). A client failing authentication (a `401`, or the `403` of a token for another tenant or
+  without `rest`) more than `QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW` (20) times within
+  `QOD_DATA_EDGE_AUTH_WINDOW_SEC` (60 s) is answered `429 too_many_auth_failures` with
+  `Retry-After` on every request for `QOD_DATA_EDGE_AUTH_BLOCK_SEC` (300 s), ahead of the CORS
+  preflight, the gates and any credential lookup; a success resets nothing, the account lockout is
+  never fed, and at most `QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES` (100000) client keys are kept.
+  The client key is the TCP peer, or, from a peer in `QOD_DATA_EDGE_TRUSTED_PROXIES` (CIDRs),
+  the right-most untrusted `X-Forwarded-For` hop; IPv6 is keyed per /64. Each user (all their
+  tokens together) holds at most `QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER` (4, at most
+  `QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS`) requests in flight, each until the node work it started
+  has ended (a statement past its `504`, a streamed body), `429 too_many_requests` with
+  `Retry-After: 1` past it; a full edge stays `503 edge_busy`. Both are per replica. The Helm chart
+  gains `dataEdge.corsAllowedOrigins`, `trustedProxies`, `authThrottle.*`, `maxConcurrentPerUser`,
+  `maxConcurrentParquet` and `maxStreamSec`, empty by default (the manager's defaults apply), and
+  the README's nginx example passes `X-Forwarded-For`, `OPTIONS` for CORS and a read timeout
+  sized for streams.
 
 - **Azure Blob / ADLS Gen2 through the instance's identity.** An `az://`, `azure://` or `abfss://`
   data path can sign with no account key: set `QOD_AZURE_CREDENTIAL_CHAIN` (the azure extension's

@@ -393,7 +393,8 @@ are never re-checked. The UI profile page's token form picks from the same list.
 
 The `tools` axis also governs the read-only REST data edge through the reserved name
 `rest` (no MCP tool can take that name): a token with no `--tool` flag may use the edge,
-a token minted with `--tool` must include `--tool rest` to use it. See "Reading over HTTP
+a token minted with `--tool` must include `--tool rest` to use it. A JWT of the tenant's own
+OIDC provider, which the edge also accepts, carries no tools axis. See "Reading over HTTP
 (REST data edge)" below.
 
 The MCP server lives at `POST /mcp` on the manager port (`QOD_MCP_ENABLED`, default
@@ -2671,18 +2672,37 @@ loads. One container per server (normally one per host):
 ## Reading over HTTP (REST data edge)
 
 Read-only HTTP for tools that speak nothing else (n8n, Zapier, a spreadsheet import, a
-cache): tables and views as `GET` resources, JSON or CSV, under `/data/v1` on the manager
+cache, a notebook): tables and views as `GET` resources, JSON or CSV (rows also as streamed
+Arrow IPC or Parquet), under `/data/v1` on the manager
 port (`:20900`, plain HTTP like the rest of the manager; TLS is the reverse proxy's). Off by
 default; turn it on with `QOD_DATA_EDGE_ENABLED=true` in the manager's environment (Helm:
 `dataEdge.enabled=true`). The boot banner prints a `REST (data)` line when it is on. Every
 request under `/data/` is answered by the edge (a 404 included), so `/data/../api/...` never
 reaches a manager route; anything else falls through to the manager.
 
-**Credentials: personal access tokens only.** Never the static `X-API-Key`, a session
-cookie, HTTP Basic or `?access_token=`. A superuser's token is refused (401): mint it from a
-tenant user. The URL's tenant must be the token owner's tenant (otherwise 403 `forbidden`).
-The token's `tools` axis must be unrestricted or include `rest`; its `databases`, `pools`
-and `maxRows` / `stmtTimeoutMs` axes apply as everywhere else.
+**Credentials: a personal access token, or a JWT of the tenant's own OIDC provider**, as
+`Authorization: Bearer`. Never the static `X-API-Key`, a session cookie, HTTP Basic or
+`?access_token=`. A superuser's token is refused (401): mint it from a tenant user. The
+URL's tenant must be the token owner's tenant (otherwise 403 `forbidden`). The token's
+`tools` axis must be unrestricted or include `rest`; its `databases`, `pools` and
+`maxRows` / `stmtTimeoutMs` axes apply as everywhere else.
+
+A tenant whose users sign in through its OWN OIDC provider (`qod tenant set-auth ...`) can
+also send a token of that provider as the bearer: an ID token, or an access token whose
+audience is the tenant's client id. It is checked by the URL tenant's provider only
+(issuer, audience, signature, expiry), never by the manager-wide providers; it must carry
+`exp`; and the user it names (`preferred_username`, else `email`, which then counts only
+when the provider marks it verified, else `sub`) must exist and be enabled in that tenant.
+Its role and group claims widen the user's grants by name, as on FlightSQL; it carries no
+token restriction. A tenant without its own provider answers 401 to any JWT. A bearer
+starting `qod_pat_` is always read as a PAT.
+
+```bash
+# OIDC: the same calls with the provider's token instead of a PAT
+JWT=<an ID token for alice from the tenant's IdP>
+curl -H "Authorization: Bearer $JWT" \
+  "http://localhost:20900/data/v1/tenant/acme/database/acme_tpch/schemas"
+```
 
 ```bash
 # 1. As the tenant user who will read (or an admin minting for a service user's session):
@@ -2700,13 +2720,35 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 # CSV instead of JSON
 curl -H "Authorization: Bearer $TOKEN" "$BASE/schemas/tpch1/tables/orders/rows?limit=10&format=csv"
+
+# Arrow IPC or Parquet, streamed (/rows only); -D keeps the headers for X-QoD-Limit
+curl -D headers.txt -H "Authorization: Bearer $TOKEN" -o orders.arrow \
+  "$BASE/schemas/tpch1/tables/orders/rows?order=o_orderkey&limit=50000&format=arrow"
+curl -H "Authorization: Bearer $TOKEN" -o orders.parquet \
+  "$BASE/schemas/tpch1/tables/orders/rows?order=o_orderkey&limit=50000&format=parquet"
+```
+
+Reading the streamed formats from Python (pyarrow, pandas, polars and DuckDB read both):
+
+```python
+import pyarrow as pa, pyarrow.parquet as pq, requests
+h = {"Authorization": f"Bearer {token}"}
+r = requests.get(f"{base}/schemas/tpch1/tables/orders/rows",
+                 params={"order": "o_orderkey", "limit": 50000, "format": "arrow"},
+                 headers=h, stream=True)
+r.raise_for_status()
+table = pa.ipc.open_stream(r.raw).read_all()   # raises if the stream was aborted
+more = table.num_rows == int(r.headers["X-QoD-Limit"])   # then ask again with offset=50000
 ```
 
 `/rows` parameters:
 
 - `select=a,b` (default: every column the caller may see), `order=a.desc.nullslast,b`,
   `limit` (default `QOD_DATA_EDGE_DEFAULT_LIMIT`, 1000), `offset` (needs `order`), `pool=<name>`,
-  `format=json|csv` (or the `Accept` header).
+  `format=json|csv|arrow|parquet` (or the `Accept` header: `application/json`, `text/csv`,
+  `application/vnd.apache.arrow.stream`, `application/vnd.apache.parquet`). The listings and
+  the table detail serve json and csv only; anything else is 406 `unsupported_format`, and so
+  is `parquet` when the manager runs on Windows.
 - Filters: `<column>=<op>.<value>` with `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`,
   `ilike` (`*` is the wildcard, at most 4), `in.(a,b,"c,d")`, `is.null|true|false`, each
   negatable with `not.` (`status=not.in.(X,Y)`). Repeating a filter ANDs it.
@@ -2733,6 +2775,21 @@ curl -H "Authorization: Bearer $TOKEN" "$BASE/schemas/tpch1/tables/orders/rows?l
   heap: past it a request waits up to its statement bound, then answers 503 `edge_busy`.
   At most `QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS` (256) edge requests are answered at once;
   past it a request answers 503 `edge_busy` at once.
+- **Streamed formats (`arrow`, `parquet`) page by `X-QoD-Limit`.** They are written as the
+  node delivers its batches, with bounded memory. `X-QoD-Limit`, sent up front, is the
+  effective row limit `min(limit or QOD_DATA_EDGE_DEFAULT_LIMIT, QOD_DATA_EDGE_MAX_ROWS, the
+  token's maxRows)`: a page holding exactly that many rows may continue, so ask again with
+  `offset` (and `order`). `Content-Range` and `X-QoD-Truncated` come too, as HTTP TRAILERS
+  after the body, but browsers, many clients and nginx drop trailers: do not rely on them. A
+  stream that reaches `QOD_DATA_EDGE_MAX_RESPONSE_BYTES` with rows left is ABORTED (the
+  connection drops without the terminating chunk), never ended as if complete: lower
+  `limit` until a page fits (a page that outgrows the cap before its first byte answers 400
+  `invalid_parameter` on `limit`). A clean end means a whole page. An answer still running
+  `QOD_DATA_EDGE_MAX_STREAM_SEC` (600 s) after its result arrived (a slow reader, a stalled
+  node) is aborted too, or answered 504 if its first batch has not come. At most
+  `QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET` (2) Parquet bodies are written at once, one per user
+  (429 `too_many_requests` past either): each runs an in-process DuckDB limited to 64 MB
+  outside the JVM heap. Views keep their rules in these formats too.
 
 Things to know:
 
@@ -2775,22 +2832,60 @@ Things to know:
   than the hold, or the manager refuses to boot; a request to a cold pool that the edge's
   own wait cuts short still answers 503 `pool_resuming`. On a warm pool a statement past
   that wait answers 504. Every 503 carries `Retry-After`.
-- **Expose only `/data/`, through a reverse proxy that rate-limits per client and per
-  `Authorization` value.** The edge shares the manager port with the admin API (`/api`),
+- **Failed-auth throttle (429 `too_many_auth_failures`).** A client that fails
+  authentication (401, or the 403 `forbidden` of a token for another tenant or without
+  `rest`) more than `QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW` (20) times within
+  `QOD_DATA_EDGE_AUTH_WINDOW_SEC` (60 s) is blocked for `QOD_DATA_EDGE_AUTH_BLOCK_SEC` (300 s):
+  every request from it, a valid token's and a CORS preflight included, gets 429 with
+  `Retry-After` (the seconds left), before any credential is looked at. A success does not
+  reset the count; `acl_denied`, 404 and 400 answers never count; it never locks an account
+  (`QOD_AUTH_LOCKOUT_*` is unrelated). Each block is audited once as `auth.rest.throttled`
+  (origin `rest-data`, rate-limited) with a WARN in the manager log.
+  `QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES` (100000) client keys are tracked.
+- **Behind a load balancer or reverse proxy, set `QOD_DATA_EDGE_TRUSTED_PROXIES`.** The
+  client is the TCP peer, so without it every client shares the proxy's budget and one
+  guessing client blocks them all. List the proxies as CIDRs
+  (`QOD_DATA_EDGE_TRUSTED_PROXIES=10.0.0.0/8,fd00::/8`, the same syntax as
+  `QOD_FLEET_TRUSTED_PROXIES`); `X-Forwarded-For` is then read from the right, skipping
+  trusted hops (a `:port` is ignored, and a hop that is not an address falls back to the
+  peer), and is ignored from any other peer, so a client cannot pick its own key. IPv6
+  clients are grouped per /64. Helm: `dataEdge.trustedProxies`.
+- **Per-user cap (429 `too_many_requests`).** Each user has at most
+  `QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER` (4, at most `QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS`)
+  requests in flight, whatever the number of their tokens, answered 429 with
+  `Retry-After: 1` past it. A request keeps its slot until the node work it started has
+  ended: a statement still running after its 504, a streamed body still being read. When
+  the whole edge is full the answer is 503 `edge_busy` instead: 429 means "you", 503 "the
+  edge". These limits are per manager replica (N replicas, N times the budget).
+- **Browser apps (CORS).** Off by default. `QOD_DATA_EDGE_CORS_ALLOWED_ORIGINS` lists exact
+  origins (`https://app.example.com,http://localhost:5173`) or `*`; a malformed entry, or
+  `*` mixed with origins, stops the manager at boot. Allowed origins may send `GET` with
+  `Authorization` and `Accept`, and read `X-QoD-Snapshot`, `X-QoD-Truncated`, `X-QoD-Limit`,
+  `Content-Range`, `X-Request-Id` and `Retry-After` (not trailers: page by `X-QoD-Limit`).
+  Credentials (cookies) are never allowed: the app sends the token itself, with
+  `credentials: 'omit'`. Only `/data/` answers carry CORS headers. The proxy in front must
+  let `OPTIONS` through. Helm: `dataEdge.corsAllowedOrigins`.
+- **Metrics.** `/metrics` carries `qod_data_edge_requests_total{route,format,status}`,
+  `qod_data_edge_request_seconds{route,format}` (to the end of a streamed body),
+  `qod_data_edge_rejections_total{reason}` (`edge_busy`, `auth_failures`, `user_cap`,
+  `parquet_cap`) and `qod_data_edge_stream_aborts_total{route,format}` (streamed bodies cut,
+  abandoned by their client, or never started). No tenant or principal label.
+- **Expose only `/data/`, through a reverse proxy that keeps volumetric rate limits.** The
+  edge shares the manager port with the admin API (`/api`),
   the console (`/ui`), `/mcp`, `/health`, `/ready` and `/metrics`, which stay internal: the
   proxy routes the `/data/` prefix alone (nginx, ALB `path-pattern /data/*`, GCP URL map
   prefix `/data/`, Azure path rule `/data/*` or Gateway API `PathPrefix: /data/`, Ingress
   `path: /data/` with `pathType: Prefix`; the README's "Exposing the data edge" has an
-  nginx example). Callers inside the network bypass the proxy, and a NetworkPolicy cannot
-  tell `/data/` from the admin API on the same port. The edge has no per-client throttle or
-  per-user concurrency cap of its own yet: every bad token costs a control-plane lookup,
-  and a valid token can run heavy reads concurrently, bounded only by the row, byte, time
-  and concurrent-request caps.
+  nginx example: `X-Forwarded-For`, `OPTIONS` when CORS is on, `proxy_http_version 1.1`
+  and a `proxy_read_timeout` above the statement timeout plus
+  `QOD_DATA_EDGE_MAX_STREAM_SEC`). Callers inside the network bypass the proxy, and a
+  NetworkPolicy cannot tell `/data/` from the admin API on the same port.
 - Errors are `{"error": "<code>", "message": "..."}`: 401 `unauthorized` (one body for every
   credential failure), 403 `forbidden` / `acl_denied`, 404 `not_found`, 400
   `invalid_filter` / `unknown_column` / `order_required` / `invalid_parameter`, 406
-  `unsupported_format`, 502 `upstream_error`, 503 `pool_resuming` / `pool_unavailable` /
-  `edge_busy`, 504 `statement_timeout`. The message of a 502 carries a request id: the manager log has a
+  `unsupported_format`, 429 `too_many_auth_failures` / `too_many_requests`, 502
+  `upstream_error`, 503 `pool_resuming` / `pool_unavailable` / `edge_busy`, 504
+  `statement_timeout`. Every answer carries `X-Request-Id`. The message of a 502 carries a request id: the manager log has a
   WARN line under that id with the failure class, and the node's own text at DEBUG only.
 
 ## Hardening (node enforcement, pod security, network policy, reader eviction)
@@ -3023,6 +3118,11 @@ The audit reads the answering replica's configuration and the shared control pla
 | `/api/*` returns 401 (the CLI adds "run qod login, or set QOD_TOKEN to a personal access token") | No valid credential on the call: none sent, an expired or revoked session or PAT, or a former static API key | `qod login`, or set `QOD_TOKEN` to a personal access token (`X-API-Key: <token>` on raw REST calls) |
 | REST data edge (`/data/v1`) returns 401 on every call | Not a live PAT of a tenant user: static key, session, superuser-owned or revoked token | Mint a PAT as the tenant user (`qod auth pat create --tool rest ...`) and send `Authorization: Bearer qod_pat_...` |
 | REST data edge returns 403 `forbidden` | Path tenant is not the token's tenant, or the token's `tools` axis lacks `rest` | Fix the URL's tenant, or mint a token with `--tool rest` (or no `--tool` at all) |
+| REST data edge returns 401 to an OIDC token | The URL's tenant has no OIDC provider of its own, the token lacks `exp` or is for another issuer or audience, it names its user by an unverified email, or its user is not provisioned (or is disabled) in the tenant | Configure the tenant's provider (`qod tenant set-auth`), create the user in the tenant, have the IdP send `preferred_username` (or `email_verified: true`), or use a PAT |
+| REST data edge returns 429 `too_many_auth_failures`, even with a valid token | The client failed authentication more than `QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW` times in the window and is blocked for `QOD_DATA_EDGE_AUTH_BLOCK_SEC` | Wait out `Retry-After` and fix the failing client. If EVERY client is blocked at once, the edge sits behind a proxy it does not trust: set `QOD_DATA_EDGE_TRUSTED_PROXIES` to the proxy's CIDRs |
+| REST data edge returns 429 `too_many_requests` | The user already has `QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER` requests in flight (all their tokens count together, and a 504'd statement or a streamed body keeps its slot until the node is done), or, Parquet only, the user already streams a Parquet body or the edge `QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET` of them | Retry after `Retry-After: 1`, run fewer requests in parallel, or raise the cap |
+| A streamed Arrow / Parquet download from the REST data edge breaks off mid-way | The page reached `QOD_DATA_EDGE_MAX_RESPONSE_BYTES` with rows left, or ran past `QOD_DATA_EDGE_MAX_STREAM_SEC`, or the proxy's read timeout cut it; the edge aborts rather than end a partial page cleanly | Lower `limit` (page with `X-QoD-Limit` and `offset`), read faster, or raise the proxy's read timeout |
+| Browser app gets a CORS error from the REST data edge | Its origin is not in `QOD_DATA_EDGE_CORS_ALLOWED_ORIGINS` (exact scheme, host and port), the proxy refuses `OPTIONS`, the app sends credentials, or the client is throttled (its preflight gets a 429) | Add the origin and restart, let `OPTIONS` through the proxy, send the token in `Authorization` with `credentials: 'omit'` |
 | Manager boots with `WARNING: QOD_API_KEY (quack-on-demand.apiKey) was removed and is ignored`, and clients sending the key get 401 | `QOD_API_KEY` is set to a non-empty value (shell, container env, chart `env`, or `quack-on-demand.apiKey` in an operator config file); the manager no longer accepts a static API key | Unset it everywhere it is set. Mint a personal access token for automation (`qod login`, then `qod auth pat create`) and point scripts (`QOD_TOKEN`), MCP clients and SCIM connectors at it |
 | `qod start` / `qod serve` (with or without `--demo`) print `warning: QOD_API_KEY is set` | The key is in your shell, or an earlier `qod setup` stored it in the `[start]` table of the CLI profile file; it is ignored and never passed to the manager | `unset QOD_API_KEY`, or `qod setup --unset QOD_API_KEY --non-interactive` (or delete the line from the `[start]` table of the file the message names) |
 | Manager refuses to boot: `the FlightSQL edge and the Quack front door have no authenticator: ...` | `QOD_AUTH_DB_ENABLED=false` and no other `quack-flightsql.auth` provider: the FlightSQL edge and the Quack front door would refuse every client. System-scope OIDC (`QOD_MGMT_OIDC_*`) does not count: it signs in to the admin UI and REST only | `QOD_AUTH_DB_ENABLED=true`, or a Keycloak or Azure password backend (`QOD_AUTH_KEYCLOAK_ENABLED=true` / `QOD_AUTH_AZURE_ENABLED=true` with their settings), or a bearer provider (`JWT_SECRET_KEY` or `JWT_PUBLIC_KEY_PATH`, `QOD_AUTH_GOOGLE_ENABLED=true`, `QOD_AUTH_AWS_ENABLED=true`) |
