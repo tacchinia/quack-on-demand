@@ -1348,7 +1348,7 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     val fx    = fixture(dataRows = 3, pageBudget = pages)
     val ok    = okOf(rows(fx, "customer", "format=arrow"))
     header(ok.headers, "Content-Type") shouldBe Some("application/vnd.apache.arrow.stream")
-    header(ok.headers, "Trailer") shouldBe Some("Content-Range, X-QoD-Truncated")
+    header(ok.headers, "Trailer") shouldBe Some("X-QoD-Content-Range, X-QoD-Truncated")
     header(ok.headers, "X-QoD-Snapshot") shouldBe Some("7")
     header(ok.headers, "Content-Range") shouldBe None
     header(ok.headers, "Content-Length") shouldBe None
@@ -1361,7 +1361,7 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     pages.holds("rid-0001") shouldBe true
     arrowIds(drain(s)) shouldBe Vector(0, 1, 2)
     fx.closes.get shouldBe 2
-    trailersOf(s) shouldBe List("Content-Range" -> "0-2/*")
+    trailersOf(s) shouldBe List("X-QoD-Content-Range" -> "0-2/*")
     pages.release("rid-0001").unsafeRunSync()
   }
 
@@ -1394,13 +1394,13 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     dataSql(fx) should include("LIMIT 21 ")
     val s = streamedOf(cut)
     arrowIds(drain(s)) shouldBe (0 until 20).toVector
-    trailersOf(s) shouldBe List("Content-Range" -> "0-19/*", "X-QoD-Truncated" -> "true")
+    trailersOf(s) shouldBe List("X-QoD-Content-Range" -> "0-19/*", "X-QoD-Truncated" -> "true")
     // The client's own limit is not a truncation.
     val ownOk = okOf(rows(fx, "customer", "format=arrow&limit=5"))
     header(ownOk.headers, "X-QoD-Limit") shouldBe Some("5")
     val own = streamedOf(ownOk)
     arrowIds(drain(own)).size shouldBe 5
-    trailersOf(own).map(_._1) shouldBe List("Content-Range")
+    trailersOf(own).map(_._1) shouldBe List("X-QoD-Content-Range")
   }
 
   it should "abort the stream at the byte cap with rows left, never end it as a whole page" in {
@@ -1434,7 +1434,7 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     val fx = fixture(cfg = baseCfg.copy(maxResponseBytes = batchBytes(3000).head), dataRows = 1000)
     val s  = streamedOf(okOf(rows(fx, "customer", "format=arrow&limit=1000&order=c_id")))
     arrowIds(drain(s)) shouldBe (0 until 1000).toVector
-    trailersOf(s).map(_._1) shouldBe List("Content-Range")
+    trailersOf(s).map(_._1) shouldBe List("X-QoD-Content-Range")
   }
 
   it should "abort a body still running at maxStreamSec and release its result" in {
@@ -1729,13 +1729,13 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     val fx = fixture(cfg = baseCfg.copy(maxRows = 20, defaultLimit = 20), dataRows = 50)
     val ok = okOf(rows(fx, "customer", "format=parquet"))
     header(ok.headers, "Content-Type") shouldBe Some("application/vnd.apache.parquet")
-    header(ok.headers, "Trailer") shouldBe Some("Content-Range, X-QoD-Truncated")
+    header(ok.headers, "Trailer") shouldBe Some("X-QoD-Content-Range, X-QoD-Truncated")
     header(ok.headers, "X-QoD-Limit") shouldBe Some("20")
     val s     = streamedOf(ok)
     val bytes = drain(s)
     new String(bytes.take(4), "US-ASCII") shouldBe "PAR1"
     new String(bytes.takeRight(4), "US-ASCII") shouldBe "PAR1"
-    trailersOf(s) shouldBe List("Content-Range" -> "0-19/*", "X-QoD-Truncated" -> "true")
+    trailersOf(s) shouldBe List("X-QoD-Content-Range" -> "0-19/*", "X-QoD-Truncated" -> "true")
     fx.closes.get shouldBe 2
   }
 
