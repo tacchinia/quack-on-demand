@@ -46,7 +46,7 @@ object RestEdgeEndpoints:
       "prefix rule. Auth: `Authorization: Bearer <PAT>` (the token's tools axis must allow " +
       "`rest`) or `Bearer <JWT>` of the tenant's own OIDC provider (it must carry `exp` and name " +
       "a user provisioned and enabled in the tenant). Parameters: `pool` (default: a read-capable pool of the database), `format` " +
-      "(`json` or `csv`, and `arrow` on /rows; else `Accept`, else JSON)."
+      "(`json` or `csv`, and `arrow` or `parquet` on /rows; else `Accept`, else JSON)."
 
   private val TimeTravelNote =
     " DuckLake tables only: at most one of `asOf` (snapshot id), `asOfTag`, `asOfTs` (ISO-8601); " +
@@ -108,7 +108,8 @@ object RestEdgeEndpoints:
     .out(
       streamBinaryBody(Fs2Streams[IO])(CodecFormat.OctetStream()).description(
         "application/json (an array of objects) or text/csv, and on /rows also " +
-          "application/vnd.apache.arrow.stream (streamed), per `format` then `Accept`; the " +
+          "application/vnd.apache.arrow.stream or application/vnd.apache.parquet (streamed), " +
+          "per `format` then `Accept`; the " +
           "Content-Type header says which"
       )
     )
@@ -173,13 +174,16 @@ object RestEdgeEndpoints:
           "`offset` (needs `order`). A reserved name (select, order, limit, offset, asOf, asOfTag, " +
           "asOfTs, pool, format, branch), in any case, with a filter-shaped value is a 400 " +
           "`reserved_column`. Headers: `Content-Range`, `X-QoD-Truncated` when a server or token " +
-          "row cap or the response byte cap cut the page. With `format=arrow` the rows are " +
+          "row cap or the response byte cap cut the page. With `format=arrow` or `parquet` the rows are " +
           "streamed: `X-QoD-Limit`, the effective row limit min(limit, or " +
           "QOD_DATA_EDGE_DEFAULT_LIMIT when absent; QOD_DATA_EDGE_MAX_ROWS; token maxRows), " +
           "comes up front, and a page holding that many rows may continue; `Content-Range` and " +
           "`X-QoD-Truncated` follow as HTTP trailers, which many clients and proxies drop. A " +
           "stream that reaches the response byte cap with rows left is aborted (no terminating " +
           "chunk), never ended cleanly: lower `limit` to page under it. A stream still running " +
-          "after QOD_DATA_EDGE_MAX_STREAM_SEC is aborted the same way. " +
+          "after QOD_DATA_EDGE_MAX_STREAM_SEC is aborted the same way. Parquet is offered on " +
+          "POSIX hosts only, one answer at a time per user and " +
+          "QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET across the edge (429 `too_many_requests` past " +
+          "either). " +
           s"$PortNote$TimeTravelNote"
       )

@@ -72,6 +72,16 @@ object RestEdgeHandlers:
     ): IO[RowEncoder] =
       val kill = IO.blocking(qr.close())
       format match
+        case RestFormat.Parquet =>
+          RestParquetWriter.opening(qr.rows, limit, maxBytes, kill, poll).map { w =>
+            new RowEncoder:
+              def bytes = fs2.Stream.chunk(fs2.Chunk.array(w.first)) ++ w.rest
+              def rows  = w.rows
+              def more  = w.more
+              def cut   = w.cut
+              def abort = w.abort
+              def close = w.close()
+          }
         case RestFormat.Arrow =>
           IO(new RestArrowWriter(qr.rows, limit, maxBytes)).flatMap { w =>
             val reads    = new ForcedReads(kill)
@@ -190,14 +200,21 @@ final class RestEdgeHandlers(
     /** Bearer JWTs of the path tenant's own OIDC provider ([[RestOidc.resolve]]); PATs only when
       * left out.
       */
-    resolveOidc: (String, String) => Option[RestPrincipal] = RestAuth.NoOidc
+    resolveOidc: (String, String) => Option[RestPrincipal] = RestAuth.NoOidc,
+    /** Whether `/rows` offers Parquet; the host probe in production, a seam in specs. */
+    parquetAvailable: => Boolean = RestParquetWriter.available
 ) extends LazyLogging:
 
   import RestEdgeHandlers.*
   import RestResponses.*
 
-  /** What `/rows` negotiates. */
-  private val rowFormats: Set[RestFormat] = RestFormat.Rows
+  // Probed once, at construction (boot): the host probe forks `mkfifo` and must never run on a
+  // request's compute thread.
+  private val rowFormats: Set[RestFormat] =
+    if parquetAvailable then RestFormat.Rows else RestFormat.Rows - RestFormat.Parquet
+
+  /** The Parquet slots: one per principal, `maxConcurrentParquet` for the whole edge. */
+  private val parquetLimiter = new UserLimiter(perUser = 1, total = cfg.maxConcurrentParquet)
 
   private type Step[A] = EitherT[IO, RestError, A]
 
@@ -298,7 +315,7 @@ final class RestEdgeHandlers(
               .noSpaces
           case RestFormat.Csv => csv(List("name", "type"), cols)
           // The table detail negotiates JSON or CSV only (RestFormat.Documents).
-          case RestFormat.Arrow =>
+          case RestFormat.Arrow | RestFormat.Parquet =>
             throw new IllegalStateException("a streamed format is not a document format")
         RestOk(
           baseHeaders(fmt, pinned(t, q, loc)) ++
@@ -338,15 +355,20 @@ final class RestEdgeHandlers(
             // One bound for the statement, its rows' delivery included: the wait for the result
             // and the encoding of the page share it. A streamed body has its own, maxStreamSec.
             deadline <- io(IO(Deadline.now + timeoutFor(t.caller)))
-            out      <- execute(
-              t.copy(caller = pinnedCaller),
-              sql,
-              dataFailure(req.requestId, filtered = rq.filters.nonEmpty),
-              req
-            ) { qr =>
-              if f.streamed then
-                streamRows(f, qr, limit, req, timeoutFor(t.caller), orphaned).map(_.map(Right(_)))
-              else encoding(req.requestId, f, limit, deadline)(qr).map(_.map(Left(_)))
+            // A Parquet body's slot is taken before the data statement, never across the probe or
+            // a resume: a request over the cap costs the node nothing.
+            out <- holding(if f == RestFormat.Parquet then Some(parquetLimiter) else None, p) { pq =>
+              execute(
+                t.copy(caller = pinnedCaller),
+                sql,
+                dataFailure(req.requestId, filtered = rq.filters.nonEmpty),
+                req
+              ) { qr =>
+                if f.streamed then
+                  streamRows(f, qr, limit, req, timeoutFor(t.caller), pq, orphaned)
+                    .map(_.map(Right(_)))
+                else encoding(req.requestId, f, limit, deadline)(qr).map(_.map(Left(_)))
+              }
             }
             held = out.fold(_.bytes.capacity.toLong, _ => 2L * cfg.maxResponseBytes)
             _     <- io(pageBudget.settle(req.requestId, held))
@@ -391,6 +413,31 @@ final class RestEdgeHandlers(
       )
       _ <- lift(RestAuth.admit(p, tenant))
     yield p
+
+  /** Runs `body` under one slot of `limiter` for the principal, `(tenant, userId)` (for a PAT its
+    * OWNER, never the token itself, so minting more tokens buys no extra slots); 429 when a cap is
+    * reached. The request's own share of the slot is released when `body` ends, however it ends:
+    * the slot is taken and its release registered with no cancellation point in between. Whoever
+    * keeps the slot past `body` (a streamed body) retains a share of its own. With no limiter,
+    * under a hold of nothing.
+    */
+  private def holding[A](limiter: Option[UserLimiter], p: RestPrincipal)(
+      body: UserLimiter.Hold => Step[A]
+  ): Step[A] =
+    limiter match
+      case None    => body(UserLimiter.Hold.Released)
+      case Some(l) =>
+        EitherT(
+          IO.uncancelable { poll =>
+            IO(l.tryAcquire(userKey(p))).flatMap {
+              case None       => IO.pure(Left(RestError.TooManyRequests))
+              case Some(slot) => poll(body(slot).value).guarantee(IO(slot.release()))
+            }
+          }
+        )
+
+  /** The principal's key in the limiters: `(tenant, userId)`. */
+  private def userKey(p: RestPrincipal): (String, String) = (p.user.tenant.getOrElse(""), p.user.id)
 
   // ---- path segments and parameters ----------------------------------------------------------
 
@@ -763,16 +810,24 @@ final class RestEdgeHandlers(
     caller.restriction.stmtTimeoutMs.filter(_ > 0).map(_.toLong.millis).fold(base)(_ min base)
 
   /** The data statement's result as a streamed body in `format` (Arrow IPC through
-    * [[RestArrowWriter]]), and the encoder, which counts what it sent for the trailers. The `use`
-    * of [[execute]]: it owns `qr` from the first instruction on.
+    * [[RestArrowWriter]], Parquet through [[RestParquetWriter]]), and the encoder, which counts
+    * what it sent for the trailers. The `use` of [[execute]]: it owns `qr` from the first
+    * instruction on.
     *
-    * The deadline, `maxStreamSec`, runs from here. The first batch is pulled HERE, before the
-    * answer is committed (and while the edge's in-flight permit is held), so a node that fails
-    * early still gets an ordinary error response, and a first batch still missing at the deadline
-    * the ordinary 504. That wait is forcible ([[ForcedReads]]): a request cancelled during it, or
-    * the deadline, ends it at once, closing `qr` (its usual close) so the blocked read returns, and
-    * the encoder and the result are released. From then on the stream owns them: its finalizer
-    * closes the encoder and then the result, once.
+    * A Parquet body holds a share of the principal's Parquet slot (`pq`, one per principal,
+    * `maxConcurrentParquet` for the edge), taken by the caller right before the data statement and
+    * kept from here until the body is released: never across the probe, the catalog lookups or a
+    * resume. Each one runs an in-process DuckDB with its own memory limit, so their number is
+    * bounded apart from the in-flight cap.
+    *
+    * The deadline, `maxStreamSec`, runs from here. The first batch (and for Parquet the first
+    * bytes) is pulled HERE, before the answer is committed (and while the edge's in-flight permit
+    * is held), so a node that fails early still gets an ordinary error response, and a first batch
+    * still missing at the deadline the ordinary 504. That wait is forcible ([[ForcedReads]]): a
+    * request cancelled during it, or the deadline, ends it at once, closing `qr` (its usual close)
+    * so the blocked read returns, and the encoder, the result and the Parquet slot are released.
+    * From then on the stream owns them: its finalizer closes the encoder and then the result, once,
+    * and frees the slot.
     *
     * The stream fails, and Ember then aborts the connection instead of ending the chunked body
     * cleanly, when a batch after the first byte fails, when the response byte cap is reached with
@@ -793,31 +848,34 @@ final class RestEdgeHandlers(
       limit: Int,
       req: RestRequest,
       wait: FiniteDuration,
+      pq: UserLimiter.Hold,
       orphaned: AtomicReference[IO[Unit]]
   ): IO[Either[RestError, (fs2.Stream[IO, Byte], RowEncoder, RestUnstarted)]] =
     val rid    = req.requestId
     val closed = IO.blocking(qr.close()).attempt.void
     IO.uncancelable { poll =>
-      IO.monotonic.flatMap { handed =>
-        val deadline = handed + cfg.maxStreamSec.seconds
-        RowEncoder
-          .open(format, qr, limit, cfg.maxResponseBytes, ForcedReads.within(poll, deadline))
-          .onCancel(closed)
-          .attempt
-          .flatMap {
-            case Left(t) =>
-              closed.as(Left(openFailure(rid, t)))
-            case Right(enc) =>
-              val body = streamOf(enc, qr, rid, deadline)
-              IO(orphaned.set(body.orphan)) *>
-                IO.monotonic
-                  .flatMap { now =>
-                    val left = (deadline - now).max(Duration.Zero)
-                    (IO.sleep(wait.max(UnstartedFloor).min(left)) *> body.unstarted).start
-                  }
-                  .flatMap(body.arm)
-                  .as(Right((body.bytes, enc, body.watch)))
-          }
+      IO(pq.retain()).flatMap { share =>
+        IO.monotonic.flatMap { handed =>
+          val deadline = handed + cfg.maxStreamSec.seconds
+          RowEncoder
+            .open(format, qr, limit, cfg.maxResponseBytes, ForcedReads.within(poll, deadline))
+            .onCancel(IO(share.release()) *> closed)
+            .attempt
+            .flatMap {
+              case Left(t) =>
+                IO(share.release()) *> closed.as(Left(openFailure(rid, t)))
+              case Right(enc) =>
+                val body = streamOf(enc, qr, share, rid, deadline)
+                IO(orphaned.set(body.orphan)) *>
+                  IO.monotonic
+                    .flatMap { now =>
+                      val left = (deadline - now).max(Duration.Zero)
+                      (IO.sleep(wait.max(UnstartedFloor).min(left)) *> body.unstarted).start
+                    }
+                    .flatMap(body.arm)
+                    .as(Right((body.bytes, enc, body.watch)))
+            }
+        }
       }
     }
 
@@ -847,11 +905,13 @@ final class RestEdgeHandlers(
   )
 
   /** The body over an opened encoder, its [[RestUnstarted]] hook, and the release of a body never
-    * started (see [[streamRows]]). Exactly one of the stream and that release owns `enc` and `qr`.
+    * started (see [[streamRows]]). Exactly one of the stream and that release owns `enc`, `qr` and
+    * `share`.
     */
   private def streamOf(
       enc: RowEncoder,
       qr: QueryResult,
+      share: UserLimiter.Hold,
       rid: String,
       deadline: FiniteDuration
   ): StreamedBody =
@@ -859,6 +919,7 @@ final class RestEdgeHandlers(
     val state   = new java.util.concurrent.atomic.AtomicInteger(0)
     val release = enc.close
       .guarantee(IO.blocking(qr.close()))
+      .guarantee(IO(share.release()))
       .handleError { t =>
         logger.warn(s"rest [$rid] closing a streamed result failed: ${t.getClass.getName}")
         logger.debug(s"rest [$rid] closing a streamed result failed: ${t.getMessage}")

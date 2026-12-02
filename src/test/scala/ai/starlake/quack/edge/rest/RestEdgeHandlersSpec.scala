@@ -61,6 +61,9 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
   private val Token      = "qod_pat_alice"
   private val SuperToken = "qod_pat_root"
   private val OtherToken = "qod_pat_bob"
+  // A second token of alice's, and one of carol's (another user of acme).
+  private val Token2     = "qod_pat_alice2"
+  private val CarolToken = "qod_pat_carol"
 
   private def principal(tenant: Option[String], r: TokenRestriction, patId: String) =
     PatPrincipal(
@@ -272,13 +275,17 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
       stmtTimeout: Option[FiniteDuration] = None,
       catalog: DuckLakeCatalogReader = reader,
       pageBudget: RestPageBudget = RestPageBudget.Unbounded,
-      oidc: Map[(String, String), RestPrincipal] = Map.empty
+      oidc: Map[(String, String), RestPrincipal] = Map.empty,
+      parquet: Boolean = true
   ): Fixture =
     val calls                           = ListBuffer.empty[Call]
     val pats: Map[String, PatPrincipal] = Map(
       Token      -> principal(Some("acme"), restriction, "pat-1"),
       SuperToken -> principal(None, TokenRestriction.Unrestricted, "pat-root"),
-      OtherToken -> principal(Some("globex"), TokenRestriction.Unrestricted, "pat-bob")
+      OtherToken -> principal(Some("globex"), TokenRestriction.Unrestricted, "pat-bob"),
+      Token2     -> principal(Some("acme"), restriction, "pat-2")
+        .copy(user = RbacUser("u-pat-1", Some("acme"), "alice", "user")),
+      CarolToken -> principal(Some("acme"), restriction, "pat-carol")
     )
     var fx: Fixture                                                         = null
     def executor(recorded: Boolean): CatalogPreviewHandlers.PreviewExecutor =
@@ -296,7 +303,8 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
         tags,
         stmtTimeout = stmtTimeout,
         pageBudget = pageBudget,
-        resolveOidc = (t, jwt) => oidc.get((t, jwt))
+        resolveOidc = (t, jwt) => oidc.get((t, jwt)),
+        parquetAvailable = parquet
       ),
       calls
     )
@@ -1672,3 +1680,271 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
       awaitClosed(fx, 2)
       pages.holds("rid-0001") shouldBe false
     }
+
+  // ---- Parquet, streamed ------------------------------------------------------------------------
+
+  /** The writers' private pipe directories present right now. */
+  private def parquetDirs(): Set[String] =
+    val tmp = java.nio.file.Paths.get(System.getProperty("java.io.tmpdir"))
+    val all = java.nio.file.Files.list(tmp)
+    try
+      all.iterator.asScala
+        .map(_.getFileName.toString)
+        .filter(_.startsWith("qod-rest-parquet-"))
+        .toSet
+    finally all.close()
+
+  private def awaitDirs(expected: Set[String]): Unit =
+    val until = System.nanoTime() + 5.seconds.toNanos
+    while parquetDirs() != expected && System.nanoTime() < until do Thread.sleep(5)
+    parquetDirs() shouldBe expected
+
+  private def parquetAs(fx: Fixture, token: String) =
+    fx.handlers
+      .rows("acme", "acme_lake", "main", "customer", req("format=parquet", List(s"Bearer $token")))
+      .unsafeRunSync()
+
+  private def assumeParquet(): Unit =
+    assume(RestParquetWriter.available, "no POSIX named pipes on this host")
+
+  "format=parquet" should "stream a Parquet file of the rows, the paging headers as trailers" in {
+    assumeParquet()
+    val fx = fixture(cfg = baseCfg.copy(maxRows = 20, defaultLimit = 20), dataRows = 50)
+    val ok = okOf(rows(fx, "customer", "format=parquet"))
+    header(ok.headers, "Content-Type") shouldBe Some("application/vnd.apache.parquet")
+    header(ok.headers, "Trailer") shouldBe Some("Content-Range, X-QoD-Truncated")
+    header(ok.headers, "X-QoD-Limit") shouldBe Some("20")
+    val s     = streamedOf(ok)
+    val bytes = drain(s)
+    new String(bytes.take(4), "US-ASCII") shouldBe "PAR1"
+    new String(bytes.takeRight(4), "US-ASCII") shouldBe "PAR1"
+    trailersOf(s) shouldBe List("Content-Range" -> "0-19/*", "X-QoD-Truncated" -> "true")
+    fx.closes.get shouldBe 2
+  }
+
+  it should "answer 400 when the byte cap is reached before the first byte" in {
+    assumeParquet()
+    // 3000 rows in batches of 1024: the first batch alone is past the cap.
+    val pages = budget()
+    val fx    = fixture(
+      cfg = baseCfg.copy(maxResponseBytes = batchBytes(3000).head - 1),
+      dataRows = 3000,
+      pageBudget = pages
+    )
+    val e = errOf(rows(fx, "customer", "format=parquet&limit=3000&order=c_id"))
+    (e._1, e._3.error) shouldBe (StatusCode.BadRequest, "invalid_parameter")
+    e._3.message should include("limit")
+    fx.closes.get shouldBe 2
+    pages.holds("rid-0001") shouldBe false
+  }
+
+  it should "abort at the byte cap with rows left, never sending a whole file" in {
+    assumeParquet()
+    // About 20 bytes a row: a 600 KiB cap falls past the first 16384-row group.
+    val fx = fixture(
+      cfg = baseCfg.copy(maxResponseBytes = 600L * 1024, maxRows = 100000),
+      dataRows = 50000
+    )
+    val s    = streamedOf(okOf(rows(fx, "customer", "format=parquet&limit=50000&order=c_id")))
+    val sent = ListBuffer.empty[Byte]
+    val out  = s.bytes.chunks.evalMap(c => IO(sent ++= c.toList)).compile.drain.attempt
+    out.unsafeRunSync().isLeft shouldBe true
+    // No footer: what went out is not a Parquet file.
+    new String(sent.takeRight(4).toArray, "US-ASCII") should not be "PAR1"
+    fx.closes.get shouldBe 2
+  }
+
+  it should "answer 429 past maxConcurrentParquet, and free the slot with the body" in {
+    assumeParquet()
+    val fx    = fixture(cfg = baseCfg.copy(maxConcurrentParquet = 1))
+    val first = streamedOf(okOf(rows(fx, "customer", "format=parquet")))
+    val e     = errOf(parquetAs(fx, CarolToken))
+    (e._1, e._3.error, header(e._2, "Retry-After")) shouldBe
+      (StatusCode.TooManyRequests, "too_many_requests", Some("1"))
+    // Refused before its data statement: only its probe ran, and was closed; the first body's
+    // data result is still open.
+    fx.closes.get shouldBe 2
+    fx.calls.count(c => !c.sql.endsWith("LIMIT 0")) shouldBe 1
+    // Other formats are not bounded by it.
+    drain(streamedOf(okOf(rows(fx, "customer", "format=arrow"))))
+    drain(first)
+    drain(streamedOf(okOf(rows(fx, "customer", "format=parquet"))))
+  }
+
+  it should "admit one Parquet body per user, whatever their tokens, beside other users' bodies" in {
+    assumeParquet()
+    val fx    = fixture(cfg = baseCfg.copy(maxConcurrentParquet = 2))
+    val first = streamedOf(okOf(parquetAs(fx, Token)))
+    val e     = errOf(parquetAs(fx, Token2))
+    (e._1, e._3.error, header(e._2, "Retry-After")) shouldBe
+      (StatusCode.TooManyRequests, "too_many_requests", Some("1"))
+    drain(streamedOf(okOf(parquetAs(fx, CarolToken))))
+    drain(first)
+    drain(streamedOf(okOf(parquetAs(fx, Token2))))
+  }
+
+  it should "hold no Parquet slot while the probe (or the resume behind it) is running" in {
+    assumeParquet()
+    val gate                                  = new CountDownLatch(1)
+    val arrived                               = new CountDownLatch(1)
+    val firstProbe                            = new AtomicBoolean(true)
+    val probeHeld: AtomicInteger => Responder = closes =>
+      sql =>
+        if sql.endsWith("LIMIT 0") && firstProbe.getAndSet(false) then
+          IO(arrived.countDown()) *> IO.blocking(gate.await(10, TimeUnit.SECONDS)) *>
+            defaultResponder(closes, 3)(sql)
+        else defaultResponder(closes, 3)(sql)
+    val fx    = fixture(cfg = baseCfg.copy(maxConcurrentParquet = 1), respond = Some(probeHeld))
+    val alice = IO(parquetAs(fx, Token)).start.unsafeRunSync()
+    arrived.await(5, TimeUnit.SECONDS) shouldBe true
+    // The edge's only Parquet slot is free while alice's probe waits.
+    drain(streamedOf(okOf(parquetAs(fx, CarolToken))))
+    gate.countDown()
+    drain(streamedOf(okOf(alice.joinWithNever.unsafeRunSync())))
+  }
+
+  it should "read a view at the current state, unpinned and uncached, and refuse asOf on it" in {
+    assumeParquet()
+    val fx = fixture()
+    val ok = okOf(rows(fx, "v_customer", "format=parquet"))
+    drain(streamedOf(ok))
+    fx.calls.map(_.sql).foreach(_ should not include "AT (")
+    header(ok.headers, "X-QoD-Snapshot") shouldBe None
+    header(ok.headers, "Cache-Control") shouldBe Some("private, no-cache")
+    val e = errOf(rows(fixture(), "v_customer", "format=parquet&asOfTag=v1"))
+    (e._1, e._3.error) shouldBe (StatusCode.BadRequest, "invalid_selector")
+  }
+
+  it should "answer a resuming pool with the same 503 and Retry-After as JSON" in {
+    val resuming: AtomicInteger => Responder =
+      _ => _ => IO.pure(Left(RouterFailure.Unavailable("pool is resuming, retry shortly")))
+    val e = errOf(rows(fixture(respond = Some(resuming)), "customer", "format=parquet"))
+    (e._1, e._3.error, header(e._2, "Retry-After")) shouldBe
+      (StatusCode.ServiceUnavailable, "pool_resuming", Some("5"))
+  }
+
+  it should "be a 406 on a host that cannot stream it" in {
+    val fx = fixture(parquet = false)
+    errOf(rows(fx, "customer", "format=parquet"))._3.error shouldBe "unsupported_format"
+    val viaAccept = fx.handlers
+      .rows(
+        "acme",
+        "acme_lake",
+        "main",
+        "customer",
+        req(accept = Some("application/vnd.apache.parquet"))
+      )
+      .unsafeRunSync()
+    errOf(viaAccept)._1 shouldBe StatusCode.NotAcceptable
+    fx.calls shouldBe empty
+  }
+
+  it should "release the result, the writer and the slot when cancelled while it reads the first batch" in {
+    assumeParquet()
+    val before                             = parquetDirs()
+    val reading                            = new CountDownLatch(1)
+    val gate                               = new CountDownLatch(1)
+    val stream: AtomicInteger => Responder = closes =>
+      sql =>
+        if sql.endsWith("LIMIT 0") then defaultResponder(closes, 1)(sql)
+        else
+          IO {
+            val inner  = TestArrow.readerFor("SELECT range::INTEGER AS c_id FROM range(3)")
+            val reader = new GatedReader(inner, reading, gate)
+            Right(
+              QueryResult(reader, () => { closes.incrementAndGet(); reader.close() }, "n-data", 1L)
+            )
+          }
+    val fx = fixture(
+      cfg = baseCfg.copy(maxConcurrentParquet = 1),
+      respond = Some(stream)
+    )
+    val fiber = fx.handlers
+      .rows("acme", "acme_lake", "main", "customer", req("format=parquet"))
+      .start
+      .unsafeRunSync()
+    reading.await(5, TimeUnit.SECONDS) shouldBe true
+    val cancel = fiber.cancel.start.unsafeRunSync()
+    Thread.sleep(50)
+    gate.countDown()
+    cancel.joinWithNever.unsafeRunSync()
+    awaitClosed(fx, 2)
+    awaitDirs(before)
+    // The edge's only slot is free again.
+    drain(streamedOf(okOf(parquetAs(fx, CarolToken))))
+  }
+
+  it should "free a request cancelled while its writer opens, within about a second" in {
+    assumeParquet()
+    // Parquet waits for its first bytes, which need a whole row group: the node stalls on the
+    // second batch.
+    Unblock.values.foreach { unblock =>
+      val before = parquetDirs()
+      val fx     = fixture(respond = Some(stalledRows(stallFrom = 1, stallMs = 8000, unblock)))
+      val fiber  = fx.handlers
+        .rows("acme", "acme_lake", "main", "customer", req("format=parquet&limit=3000"))
+        .start
+        .unsafeRunSync()
+      Thread.sleep(700)
+      val t0 = System.nanoTime()
+      fiber.cancel.unsafeRunSync()
+      val ms = millisSince(t0)
+      info(s"$unblock: the cancel returned after $ms ms")
+      ms should be < 2000L
+      awaitClosed(fx, 2)
+      awaitDirs(before)
+    }
+  }
+
+  it should "not hold a Parquet request past maxStreamSec" in {
+    assumeParquet()
+    Unblock.values.foreach { unblock =>
+      val before = parquetDirs()
+      val fx     = fixture(
+        cfg = baseCfg.copy(maxStreamSec = 1),
+        respond = Some(stalledRows(stallFrom = 1, stallMs = 8000, unblock))
+      )
+      val t0 = System.nanoTime()
+      // DuckDB writes nothing before its first row group, which needs the stalled batches: the
+      // deadline falls while the writer opens.
+      val e  = errOf(rows(fx, "customer", "format=parquet&limit=3000"))
+      val ms = millisSince(t0)
+      info(s"$unblock: answered after $ms ms")
+      (e._1, e._3.error) shouldBe (StatusCode.GatewayTimeout, "statement_timeout")
+      ms should be < 2500L
+      awaitClosed(fx, 2)
+      awaitDirs(before)
+    }
+  }
+
+  it should "not hold a started Parquet stream past maxStreamSec" in {
+    assumeParquet()
+    // Two rows of 4 MB per row group, so the first bytes go out before the node stalls.
+    val wide = (closes: AtomicInteger) =>
+      (sql: String) =>
+        if sql.endsWith("LIMIT 0") then defaultResponder(closes, 1)(sql)
+        else
+          IO {
+            val inner = TestArrow.readerFor(
+              "SELECT range::INTEGER AS c_id, repeat('x', 4000000) AS c_email FROM range(4)"
+            )
+            val reader = new StalledReader(inner, 1, 8000, Unblock.OnClose)
+            Right(
+              QueryResult(reader, () => { closes.incrementAndGet(); reader.close() }, "n-data", 1L)
+            )
+          }
+    val before = parquetDirs()
+    val fx     = fixture(
+      cfg = baseCfg.copy(maxStreamSec = 2, maxResponseBytes = 1L << 30),
+      respond = Some(wide)
+    )
+    val t0  = System.nanoTime()
+    val s   = streamedOf(okOf(rows(fx, "customer", "format=parquet&limit=4")))
+    val out = s.bytes.compile.drain.attempt.unsafeRunSync()
+    val ms  = millisSince(t0)
+    info(s"the stream ended after $ms ms")
+    out.left.toOption.get shouldBe a[java.util.concurrent.TimeoutException]
+    ms should be < 3500L
+    fx.closes.get shouldBe 2
+    awaitDirs(before)
+  }
