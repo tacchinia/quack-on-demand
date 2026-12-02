@@ -59,6 +59,37 @@ class RestArrowWriterSpec extends AnyFlatSpec with Matchers:
       case (_, rows, more) => (rows, more) shouldBe (2048L, false)
   }
 
+  /** A source that, like a chained Quack reader whose FETCH loop closed its last child, cannot be
+    * read again once it has answered its end.
+    */
+  private final class EndsOnce(inner: org.apache.arrow.vector.ipc.ArrowReader)
+      extends org.apache.arrow.vector.ipc.ArrowReader(PureArrow.allocator):
+    private var over                      = false
+    override def loadNextBatch(): Boolean =
+      if over then throw new IllegalStateException("read after the end")
+      val more = inner.loadNextBatch()
+      if !more then over = true
+      more
+    override def getVectorSchemaRoot()             = inner.getVectorSchemaRoot
+    override def getDictionaryVectors()            = inner.getDictionaryVectors
+    override def bytesRead(): Long                 = inner.bytesRead()
+    override protected def closeReadSource(): Unit = inner.close()
+    override protected def readSchema(): org.apache.arrow.vector.types.pojo.Schema =
+      inner.getVectorSchemaRoot.getSchema
+
+  it should "never read a source again once it has answered its end" in {
+    // Under the row cap, exactly at it, and an empty result: each ends by the source's own end.
+    for (size, cap) <- List((2500, 10000), (2048, 2048), (0, 10)) do
+      val source = new EndsOnce(PureArrow.reader(size))
+      val w      = new RestArrowWriter(source, cap, Long.MaxValue)
+      try
+        PureArrow.ids(written(w))._1 shouldBe (0 until size).toVector
+        (w.rows, w.more) shouldBe (size.toLong, false)
+      finally
+        w.close()
+        source.close()
+  }
+
   it should "write a valid stream with the schema and no batch for an empty result" in {
     val (bytes, rows, more) = write(0, maxRows = 10)
     PureArrow.ids(bytes) shouldBe (Vector.empty, 0)

@@ -105,14 +105,15 @@ final class CappedArrowReader private (
     * before the end (a prefetched batch included: its root is gone).
     */
   override def loadNextBatch(): Boolean =
+    // The end is final: `more` and `cut` were settled by the read that found it, and the source
+    // is never read past its own end.
+    if ended then return false
     val entered = readLock.synchronized {
       val open = !closed.get
       if open then reading = true
       open
     }
-    if !entered then
-      if ended then return false
-      throw new IllegalStateException("result closed before its end")
+    if !entered then throw new IllegalStateException("result closed before its end")
     val loaded =
       try
         val more = step()
