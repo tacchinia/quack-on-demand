@@ -6,6 +6,7 @@ import org.apache.arrow.vector.ipc.ArrowReader
 import org.apache.arrow.vector.types.pojo.Schema
 import org.apache.arrow.vector.{VectorLoader, VectorSchemaRoot, VectorUnloader}
 
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.jdk.CollectionConverters.*
 
 /** At most `maxRows` rows of `inner`, as an [[ArrowReader]] whose batches are `inner`'s, the one
@@ -33,7 +34,10 @@ import scala.jdk.CollectionConverters.*
   * current dictionaries.
   *
   * `close` releases this reader's root only. `inner` belongs to the query result, whose single
-  * finalizer closes it.
+  * finalizer closes it. It is safe from any thread (DuckDB's release of an exported stream calls it
+  * on its own): a read in progress keeps the root until it returns, then fails. Once closed before
+  * its end, the reader fails every read rather than answer false, which would read as the end of
+  * the page.
   */
 final class CappedArrowReader private (
     inner: ArrowReader,
@@ -45,11 +49,25 @@ final class CappedArrowReader private (
   private val out: VectorSchemaRoot =
     VectorSchemaRoot.create(inner.getVectorSchemaRoot.getSchema, alloc)
   private val loader = new VectorLoader(out)
-  private var served = 0L
-  private var sent   = 0L
-  private var extra  = false
-  private var budget = false
-  private var closed = false
+  // Read from other threads (the trailers, a teardown) once the reads are over.
+  @volatile private var served = 0L
+  @volatile private var sent   = 0L
+  @volatile private var extra  = false
+  @volatile private var budget = false
+
+  // `close` may come from another thread than the reads: DuckDB's release of the exported stream,
+  // a teardown. It must not release `out` under a read still loading into it, so it marks the
+  // reader closed and the reading thread releases `out` once its read returns, as the chained
+  // Quack reader does. `reading` is guarded by `readLock`.
+  private val readLock = new Object
+  private var reading  = false
+  private val closed   = new AtomicBoolean(false)
+  private val released = new AtomicBoolean(false)
+
+  // Set once a read answered false: the batches are over. A reader closed before that fails every
+  // later read: a consumer reads false as the end of the data, so a page cut short would pass for
+  // a whole one.
+  @volatile private var ended = false
 
   /** Rows handed out so far. */
   def rows: Long = served
@@ -65,7 +83,7 @@ final class CappedArrowReader private (
     */
   def cut: Boolean = budget
 
-  private var pending = false
+  @volatile private var pending = false
 
   /** Loads the first batch NOW, so a source that fails on it fails here, and hands that same batch
     * out on the next [[loadNextBatch]] (for a consumer, such as a native scan, that pulls on its
@@ -75,11 +93,37 @@ final class CappedArrowReader private (
     pending = loadNextBatch()
     pending
 
+  /** The next batch, false at the end; raises at the byte cap with rows left, and once closed
+    * before the end (a prefetched batch included: its root is gone).
+    */
   override def loadNextBatch(): Boolean =
+    val entered = readLock.synchronized {
+      val open = !closed.get
+      if open then reading = true
+      open
+    }
+    if !entered then
+      if ended then return false
+      throw new IllegalStateException("result closed before its end")
+    val loaded =
+      try
+        val more = step()
+        if !more then ended = true
+        more
+      finally
+        val closedMeanwhile = readLock.synchronized {
+          reading = false
+          closed.get
+        }
+        if closedMeanwhile then release()
+    // A batch loaded into a root released since is no batch.
+    if loaded && closed.get then throw new IllegalStateException("result closed while reading")
+    loaded
+
+  private def step(): Boolean =
     if pending then
       pending = false
       true
-    else if closed then false
     // Cut already: every later read raises too, never a clean end.
     else if budget then throw new CappedArrowReader.ByteCapReached
     else if served >= maxRows then
@@ -137,9 +181,13 @@ final class CappedArrowReader private (
   override def bytesRead(): Long = inner.bytesRead()
 
   override def close(closeReadSource: Boolean): Unit =
-    if !closed then
-      closed = true
-      out.close()
+    if closed.compareAndSet(false, true) then
+      // A read in progress releases the root itself when it returns.
+      if readLock.synchronized(!reading) then release()
+
+  /** Once, with no read in progress. */
+  private def release(): Unit =
+    if released.compareAndSet(false, true) then out.close()
 
   /** Never called: `getVectorSchemaRoot` is overridden, so the base class never initialises. */
   override protected def readSchema(): Schema = out.getSchema
