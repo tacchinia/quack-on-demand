@@ -270,8 +270,8 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
     )
     stack.post("/api/auth/pat/revoke", obj("id" -> s(tokens.aliceRevoked.id)), token = alice)
 
-  /** acme's own OIDC provider; globex has none, so its paths verify no JWT. Set last: the PATs above
-    * are minted from password sessions.
+  /** acme's own OIDC provider; globex has none, so its paths verify no JWT. Set last: the PATs
+    * above are minted from password sessions.
     */
   private def provisionOidc(): Unit =
     stack.post(
@@ -319,6 +319,24 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
     token.foreach(t => b.header("Authorization", s"Bearer ${t.raw}"))
     val r = http.send(b.build(), HttpResponse.BodyHandlers.ofString())
     Resp(
+      r.statusCode(),
+      r.headers().map().asScala.toMap.map((k, v) => k.toLowerCase -> v.asScala.mkString(",")),
+      r.body()
+    )
+
+  /** Status, headers (lowercase names) and the raw body: a streamed format's bytes. */
+  private def getBytes(
+      path: String,
+      token: Option[Pat],
+      query: String
+  ): (Int, Map[String, String], Array[Byte]) =
+    val b = HttpRequest
+      .newBuilder(URI.create(s"$base/data/v1/tenant/$path?$query"))
+      .timeout(java.time.Duration.ofSeconds(180))
+      .GET()
+    token.foreach(t => b.header("Authorization", s"Bearer ${t.raw}"))
+    val r = http.send(b.build(), HttpResponse.BodyHandlers.ofByteArray())
+    (
       r.statusCode(),
       r.headers().map().asScala.toMap.map((k, v) => k.toLowerCase -> v.asScala.mkString(",")),
       r.body()
@@ -445,6 +463,64 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
     okResp(
       get(rowsOf("orders"), alice, "select=o_customer,o_id&o_id=in.(10,20)&order=o_id&format=csv")
     ).body shouldBe "o_customer,o_id\r\nalice,10\r\nbob,20\r\n"
+  }
+
+  it should "stream the same rows as Arrow IPC, with the limit up front" in {
+    val r = getBytes(
+      rowsOf("orders"),
+      alice,
+      "select=o_id,o_customer&o_id=in.(10,20)&order=o_id&format=arrow"
+    )
+    withClue(new String(r._3, "UTF-8"))(r._1 shouldBe 200)
+    r._2.get("content-type") shouldBe Some("application/vnd.apache.arrow.stream")
+    r._2.get("content-length") shouldBe None
+    r._2.get("x-qod-limit").map(_.toInt).exists(_ > 0) shouldBe true
+    val alloc  = new org.apache.arrow.memory.RootAllocator()
+    val reader = new org.apache.arrow.vector.ipc.ArrowStreamReader(
+      new java.io.ByteArrayInputStream(r._3),
+      alloc
+    )
+    try
+      val rows = ListBuffer.empty[(String, String)]
+      while reader.loadNextBatch() do
+        val root = reader.getVectorSchemaRoot
+        root.getSchema.getFields.asScala.map(_.getName).toList shouldBe List("o_id", "o_customer")
+        for i <- 0 until root.getRowCount do
+          rows += ((
+            String.valueOf(root.getVector(0).getObject(i)),
+            String.valueOf(root.getVector(1).getObject(i))
+          ))
+      rows.toList shouldBe List(("10", "alice"), ("20", "bob"))
+    finally
+      reader.close()
+      alloc.close()
+  }
+
+  it should "stream the same rows as a Parquet file" in {
+    assume(
+      ai.starlake.quack.edge.rest.RestParquetWriter.available,
+      "no POSIX named pipes on this host"
+    )
+    val r = getBytes(
+      rowsOf("orders"),
+      alice,
+      "select=o_id,o_customer&o_id=in.(10,20)&order=o_id&format=parquet"
+    )
+    withClue(new String(r._3, "UTF-8"))(r._1 shouldBe 200)
+    r._2.get("content-type") shouldBe Some("application/vnd.apache.parquet")
+    val f = Files.createTempFile("rest-edge-e2e", ".parquet")
+    try
+      Files.write(f, r._3)
+      val c = java.sql.DriverManager.getConnection("jdbc:duckdb:")
+      try
+        val rs = c
+          .createStatement()
+          .executeQuery(s"SELECT o_id, o_customer FROM read_parquet('$f') ORDER BY o_id")
+        val rows = ListBuffer.empty[(String, String)]
+        while rs.next() do rows += ((rs.getString(1), rs.getString(2)))
+        rows.toList shouldBe List(("10", "alice"), ("20", "bob"))
+      finally c.close()
+    finally Files.deleteIfExists(f)
   }
 
   it should "match ilike case-insensitively and negate with not." in {
