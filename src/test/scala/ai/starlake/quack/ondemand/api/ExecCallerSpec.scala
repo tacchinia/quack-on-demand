@@ -70,3 +70,26 @@ class ExecCallerSpec extends AnyFlatSpec with Matchers:
         restriction = restriction
       )
   }
+
+  it should "forward a verified JWT's roles, groups and claims, and none by default" in {
+    val plain = ExecCaller.unrestricted("c", "dave", superuserAdmissible = false)
+    // Only a caller holding a verified bearer JWT sets these; every other call site is unchanged.
+    (plain.jwtRoles, plain.jwtGroups, plain.jwtClaims) shouldBe (Set.empty, Set.empty, Map.empty)
+    val key = PoolKey("acme", "acme_tpch1", "bi")
+    val jwt = plain.copy(
+      jwtRoles = Set("reader"),
+      jwtGroups = Set("analysts"),
+      jwtClaims = Map("sub" -> "dave"),
+      edge = "rest-data"
+    )
+    jwt.authzRequest(key) shouldBe AuthzRequest(
+      "acme",
+      "bi",
+      "dave",
+      jwtRoles = Set("reader"),
+      jwtGroups = Set("analysts"),
+      jwtClaims = Map("sub" -> "dave"),
+      superuserAdmissible = false,
+      edge = "rest-data"
+    )
+  }

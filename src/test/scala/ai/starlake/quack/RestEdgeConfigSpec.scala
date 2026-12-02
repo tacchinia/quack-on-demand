@@ -97,7 +97,7 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
       dataEdge = true
     )
     b should include(
-      "   REST (data)   : http://localhost:20900/data/v1  (PAT bearer, read-only)"
+      "   REST (data)   : http://localhost:20900/data/v1  (PAT or tenant OIDC bearer, read-only)"
     )
     b.indexOf("REST (data)") should be < b.indexOf("SQL ACL")
   }

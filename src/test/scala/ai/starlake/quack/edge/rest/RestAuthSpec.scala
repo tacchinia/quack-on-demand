@@ -5,15 +5,15 @@ import ai.starlake.quack.ondemand.state.RbacUser
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
-/** PAT bearer intake, tenant binding and the tools axis of the REST data edge, without the handler
-  * around them.
+/** Bearer intake, tenant binding and the tools axis of the REST data edge, without the handler
+  * around them. The OIDC resolver itself is [[RestOidcSpec]]'s.
   */
 class RestAuthSpec extends AnyFlatSpec with Matchers:
 
   private val Token      = "qod_pat_alice"
   private val SuperToken = "qod_pat_root"
 
-  private def principal(
+  private def pat(
       tenant: Option[String],
       restriction: TokenRestriction = TokenRestriction.Unrestricted
   ) =
@@ -29,15 +29,36 @@ class RestAuthSpec extends AnyFlatSpec with Matchers:
 
   private val resolve: String => Option[PatPrincipal] = t =>
     lookups += t
-    if t == Token then Some(principal(Some("acme")))
-    else if t == SuperToken then Some(principal(None))
-    else if t.startsWith("qod_pat_long") then Some(principal(Some("acme")))
+    if t == Token then Some(pat(Some("acme")))
+    else if t == SuperToken then Some(pat(None))
+    else if t.startsWith("qod_pat_long") then Some(pat(Some("acme")))
     else None
+
+  private def principal(
+      tenant: Option[String],
+      restriction: TokenRestriction = TokenRestriction.Unrestricted
+  ) = RestPrincipal.of(pat(tenant, restriction))
+
+  /** A JWT resolver that records what it was handed and admits every token as `dave` of acme. */
+  private val jwts = scala.collection.mutable.ListBuffer.empty[(String, String)]
+
+  private val Dave = RestPrincipal(
+    RbacUser("u-dave", Some("acme"), "dave", "user"),
+    TokenRestriction.Unrestricted,
+    patId = None
+  )
+
+  private val recordingOidc: (String, String) => Option[RestPrincipal] = (t, j) =>
+    jwts += ((t, j))
+    Some(Dave)
+
+  private def authJwt(headers: String*) =
+    RestAuth.authenticate(headers.toList, resolve, "acme", recordingOidc)
 
   private def auth(headers: String*) = RestAuth.authenticate(headers.toList, resolve)
 
   "authenticate" should "admit a live PAT bearer, whatever the scheme's case" in {
-    auth(s"Bearer $Token").map(_.patId) shouldBe Right("pat-1")
+    auth(s"Bearer $Token").map(_.patId) shouldBe Right(Some("pat-1"))
     auth(s"bearer $Token").isRight shouldBe true
     auth(s"BEARER $Token").isRight shouldBe true
   }
@@ -108,4 +129,82 @@ class RestAuthSpec extends AnyFlatSpec with Matchers:
     c.system shouldBe false
     c.restriction shouldBe r
     c.preferredNode shouldBe None
+    (c.jwtRoles, c.jwtGroups, c.jwtClaims) shouldBe (Set.empty, Set.empty, Map.empty)
+    c.superuserAdmissible shouldBe false
+  }
+
+  it should "carry a JWT principal's roles, groups and claims, keyed per user, tagged rest-data" in {
+    val p = Dave.copy(
+      jwtRoles = Set("analyst"),
+      jwtGroups = Set("finance", "analyst"),
+      jwtClaims = Map("sub" -> "dave", "exp" -> "x")
+    )
+    val c = RestAuth.callerFor(p)
+    c.connectionId shouldBe "rest-oidc-u-dave"
+    c.identity shouldBe "dave"
+    c.patId shouldBe None
+    (c.source, c.edge) shouldBe ("rest-data", "rest-data")
+    c.restriction shouldBe TokenRestriction.Unrestricted
+    c.jwtRoles shouldBe Set("analyst")
+    c.jwtGroups shouldBe Set("finance", "analyst")
+    c.jwtClaims shouldBe Map("sub" -> "dave", "exp" -> "x")
+    c.superuserAdmissible shouldBe false
+    c.system shouldBe false
+    // ... and the handshake request it connects with carries them.
+    val req = c.authzRequest(ai.starlake.quack.model.PoolKey("acme", "sales", "p1"))
+    (req.jwtRoles, req.jwtGroups, req.jwtClaims) shouldBe (c.jwtRoles, c.jwtGroups, c.jwtClaims)
+    (req.superuserAdmissible, req.edge) shouldBe (false, "rest-data")
+  }
+
+  "authenticate with a JWT resolver" should "hand a compact JWS to the path tenant's resolver" in {
+    jwts.clear()
+    authJwt("Bearer a.b.c").map(_.user.id) shouldBe Right("u-dave")
+    jwts.toList shouldBe List(("acme", "a.b.c"))
+  }
+
+  it should "never hand a PAT to the JWT resolver, nor a JWT to the PAT store" in {
+    jwts.clear()
+    lookups.clear()
+    authJwt(s"Bearer $Token").map(_.patId) shouldBe Right(Some("pat-1"))
+    // Even a PAT-prefixed bearer shaped like a JWS is a PAT, never a JWT.
+    authJwt("Bearer qod_pat_x.y.z") shouldBe Left(RestError.Unauthorized)
+    authJwt("Bearer a.b.c").isRight shouldBe true
+    lookups.toList shouldBe List(Token, "qod_pat_x.y.z")
+    jwts.toList shouldBe List(("acme", "a.b.c"))
+  }
+
+  it should "never hand an unsigned token, a JWE or another shape to the resolver" in {
+    jwts.clear()
+    val refused = List(
+      "Bearer eyJhbGciOiJub25lIn0.e30.", // alg=none: an empty signature segment
+      "Bearer a.b",
+      "Bearer a.b.c.d.e",
+      "Bearer a..c",
+      "Bearer a.b.c=",
+      "Bearer a.b.c d",
+      "Basic a.b.c"
+    )
+    refused.foreach(h => withClue(h)(authJwt(h) shouldBe Left(RestError.Unauthorized)))
+    jwts shouldBe empty
+  }
+
+  it should "refuse an overlong JWT before the resolver" in {
+    jwts.clear()
+    val body = "x" * (RestAuth.MaxTokenBytes - 4)
+    authJwt(s"Bearer a.b.$body").isRight shouldBe true
+    jwts.clear()
+    authJwt(s"Bearer a.b.${body}x") shouldBe Left(RestError.Unauthorized)
+    jwts shouldBe empty
+  }
+
+  it should "refuse a resolved principal that is not tenant-scoped" in {
+    val root =
+      RestPrincipal(RbacUser("u-root", None, "root", "admin"), TokenRestriction.Unrestricted, None)
+    RestAuth.authenticate(List("Bearer a.b.c"), resolve, "acme", (_, _) => Some(root)) shouldBe
+      Left(RestError.Unauthorized)
+  }
+
+  it should "answer 401 to a JWT when no resolver is wired (PATs only)" in {
+    RestAuth.authenticate(List("Bearer a.b.c"), resolve, "acme") shouldBe
+      Left(RestError.Unauthorized)
   }
