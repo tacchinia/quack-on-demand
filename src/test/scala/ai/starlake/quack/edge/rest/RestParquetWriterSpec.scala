@@ -227,3 +227,26 @@ class RestParquetWriterSpec extends AnyFlatSpec with Matchers:
     override def bytesRead(): Long                 = 0L
     override protected def closeReadSource(): Unit = inner.close()
     override protected def readSchema(): Schema    = inner.getVectorSchemaRoot.getSchema
+
+  "the in-process instance" should "never spill to disk, under the manager's directory or anywhere" in {
+    val dir  = Files.createTempDirectory("rest-parquet-lockdown")
+    val conn = java.sql.DriverManager.getConnection(
+      "jdbc:duckdb:",
+      ai.starlake.quack.ondemand.InProcessDuckDb.properties
+    )
+    try
+      val st = conn.createStatement()
+      // An in-memory instance spills to `.tmp` in the working directory unless told otherwise.
+      val before = st.executeQuery("SELECT current_setting('temp_directory')")
+      before.next()
+      before.getString(1) should not be empty
+      RestParquetWriter.lockDown(dir).foreach(st.execute)
+      val after = st.executeQuery("SELECT current_setting('temp_directory')")
+      after.next()
+      after.getString(1) shouldBe ""
+      // Locked: a statement cannot turn spilling back on.
+      an[java.sql.SQLException] should be thrownBy st.execute("SET temp_directory = '/tmp'")
+    finally
+      conn.close()
+      Files.deleteIfExists(dir)
+  }
