@@ -1854,9 +1854,45 @@ final case class RestEdgeConfig(
       description =
         "Comma-separated origins (scheme://host[:port], http or https) browsers may call the data edge from, or `*` for any; empty = CORS off. Applies to /data/ only; credentials are never allowed."
     )
-    corsAllowedOrigins: String = ""
+    corsAllowedOrigins: String = "",
+    // HTTP-layer abuse controls, outside the policy pipeline. Per replica: under HA the effective
+    // budget is N times these.
+    @field @ConfigField(
+      envVar = "QOD_DATA_EDGE_TRUSTED_PROXIES",
+      description =
+        "Comma-separated CIDRs (IPv4 or IPv6) of the reverse proxies or load balancers whose X-Forwarded-For the data edge believes when keying its failed-authentication throttle, walked from the right. Empty = believe none: the key is the TCP peer, so behind a proxy every client shares one budget and one client's bad tokens block everyone behind it."
+    )
+    trustedProxies: String = "",
+    @field @ConfigField(
+      envVar = "QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW",
+      description =
+        "Failed authentications a client may make on the data edge within QOD_DATA_EDGE_AUTH_WINDOW_SEC; one more blocks it for QOD_DATA_EDGE_AUTH_BLOCK_SEC (429 too_many_auth_failures). Never feeds the account lockout."
+    )
+    authFailuresPerWindow: Int = 20,
+    @field @ConfigField(
+      envVar = "QOD_DATA_EDGE_AUTH_WINDOW_SEC",
+      description =
+        "Sliding window, in seconds, over which the data edge counts a client's failed authentications."
+    )
+    authWindowSec: Int = 60,
+    @field @ConfigField(
+      envVar = "QOD_DATA_EDGE_AUTH_BLOCK_SEC",
+      description =
+        "Seconds a client blocked for failed authentication gets 429 on every data edge request, before any credential is looked at."
+    )
+    authBlockSec: Int = 300,
+    @field @ConfigField(
+      envVar = "QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES",
+      description =
+        "Client keys the data edge's failed-authentication throttle tracks (its counters and, separately, its blocks)."
+    )
+    authThrottleMaxEntries: Int = 100000
 ):
-  // `def`, not a val: ConfigRegistry pairs declared fields with constructor parameters by position.
+  // `def`s, not vals: ConfigRegistry pairs declared fields with constructor parameters by position.
+  /** The parsed `trustedProxies`; empty (trust none) when it does not parse, which boot refuses. */
+  def trustedProxyCidrs: List[Cidr] =
+    FleetConfig.parseCidrs("QOD_DATA_EDGE_TRUSTED_PROXIES", trustedProxies).getOrElse(Nil)
+
   /** The parsed `corsAllowedOrigins`; off when it does not parse, which boot refuses. */
   def cors: ai.starlake.quack.edge.rest.RestCors =
     ai.starlake.quack.edge.rest.RestCors
@@ -1905,6 +1941,11 @@ object RestEdgeConfig:
         atLeast(cfg.maxStreamSec, 1, "QOD_DATA_EDGE_MAX_STREAM_SEC"),
         atLeast(cfg.maxConcurrentParquet, 1, "QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET"),
         ai.starlake.quack.edge.rest.RestCors.parse(cfg.corsAllowedOrigins).left.toOption,
+        FleetConfig.parseCidrs("QOD_DATA_EDGE_TRUSTED_PROXIES", cfg.trustedProxies).left.toOption,
+        atLeast(cfg.authFailuresPerWindow, 1, "QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW"),
+        atLeast(cfg.authWindowSec, 1, "QOD_DATA_EDGE_AUTH_WINDOW_SEC"),
+        atLeast(cfg.authBlockSec, 1, "QOD_DATA_EDGE_AUTH_BLOCK_SEC"),
+        atLeast(cfg.authThrottleMaxEntries, 1, "QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES"),
         // A stream's deadline runs from the result's arrival; one shorter than the statement wait
         // would end a stream before a buffered page of the same statement would have timed out.
         Option.when(cfg.maxStreamSec >= 1 && cfg.maxStreamSec < cfg.stmtTimeoutSec)(

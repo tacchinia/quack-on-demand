@@ -65,6 +65,14 @@ enum RestError(val status: StatusCode, val code: String, val message: String):
         "edge_busy",
         "too many responses in flight, retry shortly"
       )
+  // A client key blocked for failed authentication (AuthThrottle). `retryAfterSec`, the seconds
+  // left on the block, becomes `Retry-After`.
+  case TooManyAuthFailures(retryAfterSec: Int)
+      extends RestError(
+        StatusCode.TooManyRequests,
+        "too_many_auth_failures",
+        "too many failed authentication attempts, retry later"
+      )
   // A per-principal or edge-wide concurrency cap (Parquet bodies); always `Retry-After: 1`.
   case TooManyRequests
       extends RestError(

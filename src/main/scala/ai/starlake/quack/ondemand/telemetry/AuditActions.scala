@@ -13,6 +13,9 @@ object AuditActions:
   // row carries their real username and tenant.
   val AuthAdminRequired = "auth.admin.required"
   val AuthTokenReadOnly = "auth.token.read_only"
+  // The REST data edge blocked a client key for repeated failed authentication (AuthThrottle).
+  // One row per block at most, rate-limited, not per refused request.
+  val AuthRestThrottled = "auth.rest.throttled"
 
   /** A credential of a disabled tenant's user refused by the API guard. */
   val AuthTenantDisabled = "auth.tenant.disabled"
@@ -153,6 +156,7 @@ object AuditActions:
     AuthApiKeyFailure,
     AuthAdminRequired,
     AuthTokenReadOnly,
+    AuthRestThrottled,
     AuthTenantDisabled,
     AuthLogin,
     AuthLoginFailure,

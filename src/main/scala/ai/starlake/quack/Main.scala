@@ -2027,6 +2027,16 @@ object Main extends IOApp with LazyLogging:
           // OPA meters, shared by the handlers (a route's answers) and the routes (the rest).
           val restMetrics =
             new ai.starlake.quack.observability.metrics.RestEdgeInstruments(metricsReg.composite)
+          // ONE failed-auth throttle, shared by the routes' pre-route check and the handlers that
+          // record failures; each new block is audited (auth.rest.throttled), at most one row a
+          // second whatever the number of client keys blocked.
+          val throttle = ai.starlake.quack.edge.rest.AuthThrottle(
+            restCfgResolved,
+            ai.starlake.quack.edge.rest.AuthThrottle.auditingBlocks(
+              auditRecorder,
+              new ai.starlake.quack.ondemand.telemetry.AuditRateLimiter(intervalMillis = 1000)
+            )
+          )
           val handlers = new ai.starlake.quack.edge.rest.RestEdgeHandlers(
             restCfgResolved,
             sup,
@@ -2055,13 +2065,15 @@ object Main extends IOApp with LazyLogging:
               providerFor = tenantOidcRegistry.forTenant,
               findUser = (t, u) => sup.findUserForLogin(t, u)
             ).resolve,
-            metrics = restMetrics
+            metrics = restMetrics,
+            throttle = Some(throttle)
           )
           new ai.starlake.quack.edge.rest.RestEdgeRoutes(
             restCfgResolved,
             ai.starlake.quack.edge.rest.RestEdgeRoutes.serverEndpoints(handlers),
             pageBudget = pageBudget,
-            metrics = restMetrics
+            metrics = restMetrics,
+            throttle = Some(throttle)
           )
         }
 

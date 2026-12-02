@@ -84,6 +84,18 @@ object RestEdgeEndpoints:
       r.attributes.lookup(TrailersAttribute).getOrElse(new RestTrailers)
     case _ => new RestTrailers
 
+  /** Where [[RestEdgeRoutes]] parks the client key it resolved from the TCP peer and, behind a
+    * trusted proxy, `X-Forwarded-For` ([[RestClientKey]]). Read from the request's attributes,
+    * never from a header the client could set.
+    */
+  private[rest] val ClientAttribute: org.typelevel.vault.Key[String] =
+    org.typelevel.vault.Key.newKey[cats.effect.SyncIO, String].unsafeRunSync()
+
+  private def client(req: ServerRequest): String = req.underlying match
+    case r: org.http4s.Request[?] =>
+      r.attributes.lookup(ClientAttribute).getOrElse(RestClientKey.Unknown)
+    case _ => RestClientKey.Unknown
+
   private def accept(req: ServerRequest): Option[String] =
     val parked = req.underlying match
       case r: org.http4s.Request[?] => r.attributes.lookup(AcceptAttribute)
@@ -97,7 +109,8 @@ object RestEdgeEndpoints:
       accept = accept(req),
       rawQuery = rawQuery(req),
       requestId = values(req, RequestIdHeader).headOption.getOrElse(""),
-      trailers = trailers(req)
+      trailers = trailers(req),
+      client = client(req)
     )
   }
 

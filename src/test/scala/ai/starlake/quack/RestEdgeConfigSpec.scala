@@ -27,6 +27,12 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
     defaults.maxConcurrentParquet shouldBe 2
     defaults.corsAllowedOrigins shouldBe ""
     defaults.cors.enabled shouldBe false
+    defaults.trustedProxies shouldBe ""
+    defaults.trustedProxyCidrs shouldBe Nil
+    defaults.authFailuresPerWindow shouldBe 20
+    defaults.authWindowSec shouldBe 60
+    defaults.authBlockSec shouldBe 300
+    defaults.authThrottleMaxEntries shouldBe 100000
   }
 
   it should "read camelCase overrides through the Main ProductHint" in {
@@ -61,10 +67,14 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
       on.copy(maxResponseBytes = 1023) -> "QOD_DATA_EDGE_MAX_RESPONSE_BYTES",
       on.copy(maxResponseBytes = RestEdgeConfig.MaxResponseBytes + 1) ->
         "QOD_DATA_EDGE_MAX_RESPONSE_BYTES",
-      on.copy(stmtTimeoutSec = 0)        -> "QOD_DATA_EDGE_STMT_TIMEOUT_SEC",
-      on.copy(maxConcurrentRequests = 0) -> "QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS",
-      on.copy(maxStreamSec = 0)          -> "QOD_DATA_EDGE_MAX_STREAM_SEC",
-      on.copy(maxConcurrentParquet = 0)  -> "QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET"
+      on.copy(stmtTimeoutSec = 0)         -> "QOD_DATA_EDGE_STMT_TIMEOUT_SEC",
+      on.copy(maxConcurrentRequests = 0)  -> "QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS",
+      on.copy(maxStreamSec = 0)           -> "QOD_DATA_EDGE_MAX_STREAM_SEC",
+      on.copy(maxConcurrentParquet = 0)   -> "QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET",
+      on.copy(authFailuresPerWindow = 0)  -> "QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW",
+      on.copy(authWindowSec = 0)          -> "QOD_DATA_EDGE_AUTH_WINDOW_SEC",
+      on.copy(authBlockSec = 0)           -> "QOD_DATA_EDGE_AUTH_BLOCK_SEC",
+      on.copy(authThrottleMaxEntries = 0) -> "QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES"
     )
     cases.foreach { case (cfg, env) =>
       withClue(env) {
@@ -129,6 +139,35 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
       .at("quack-data-edge")
       .loadOrThrow[RestEdgeConfig]
     c.cors.origins shouldBe Set("https://app.example.com")
+  }
+
+  it should "refuse an unparsable trusted proxy list, naming its env var, and parse a good one" in {
+    val on = defaults.copy(enabled = true)
+    for raw <- List("10.0.0.0/33", "not-a-cidr", "10.0.0.0/8, bogus") do
+      withClue(raw) {
+        val msg = RestEdgeConfig.validate(on.copy(trustedProxies = raw), hold).left.toOption
+        msg.getOrElse("") should include("QOD_DATA_EDGE_TRUSTED_PROXIES")
+        msg.getOrElse("") should startWith("quack-data-edge: ")
+      }
+    val good = on.copy(trustedProxies = "10.0.0.0/8, fd00::/8")
+    RestEdgeConfig.validate(good, hold) shouldBe Right(())
+    good.trustedProxyCidrs.map(_.toString) shouldBe List("10.0.0.0/8", "fd00::/8")
+    // A disabled edge is never checked.
+    RestEdgeConfig.validate(defaults.copy(trustedProxies = "nope"), hold) shouldBe Right(())
+  }
+
+  it should "read the throttle keys as camelCase overrides" in {
+    val c = ConfigSource
+      .string(
+        """quack-data-edge { trustedProxies = "192.0.2.0/24", authFailuresPerWindow = 5, """ +
+          "authWindowSec = 10, authBlockSec = 30, authThrottleMaxEntries = 50 }"
+      )
+      .withFallback(ConfigSource.default)
+      .at("quack-data-edge")
+      .loadOrThrow[RestEdgeConfig]
+    (c.trustedProxies, c.authFailuresPerWindow, c.authWindowSec, c.authBlockSec) shouldBe
+      ("192.0.2.0/24", 5, 10, 30)
+    c.authThrottleMaxEntries shouldBe 50
   }
 
   private val meta = Map("pgHost" -> "localhost", "pgPort" -> "5432", "dbName" -> "qod")

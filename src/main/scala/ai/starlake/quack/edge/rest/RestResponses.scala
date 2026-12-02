@@ -12,13 +12,17 @@ import scala.jdk.CollectionConverters.*
   * so they are not collapsed), `Accept`, the RAW query string (see [[RestQuery.parse]] on why the
   * edge decodes it itself) and the request id the server minted for it. `trailers` is where a
   * streamed answer leaves the trailer fields [[RestEdgeRoutes]] writes after its last chunk.
+  * `client` is the key the routes resolved for the failed-auth throttle ([[RestClientKey]]), from
+  * the TCP peer and, behind a trusted proxy, `X-Forwarded-For`: never a header the handlers read
+  * themselves.
   */
 final case class RestRequest(
     authorization: List[String],
     accept: Option[String],
     rawQuery: String,
     requestId: String,
-    trailers: RestTrailers = new RestTrailers
+    trailers: RestTrailers = new RestTrailers,
+    client: String = RestClientKey.Unknown
 )
 
 /** The trailer fields of one streamed response, handed from the route to [[RestEdgeRoutes]], which
@@ -138,7 +142,8 @@ object RestResponses:
     // Every 503 is retryable: a resume in progress, or a pool with no node to serve right now.
     val extra = e match
       case RestError.Unauthorized => List(Header("WWW-Authenticate", "Bearer"))
-      // A full cap frees up quickly.
+      // A blocked client learns when its block ends; a full cap frees up quickly.
+      case RestError.TooManyAuthFailures(s)             => List(Header("Retry-After", s.toString))
       case RestError.TooManyRequests                    => List(Header("Retry-After", "1"))
       case _ if status == StatusCode.ServiceUnavailable =>
         List(Header("Retry-After", RetryAfterSec.toString))
