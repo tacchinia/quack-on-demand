@@ -119,6 +119,33 @@ class AuthThrottleSpec extends AnyFlatSpec with Matchers:
     List("b", "c", "d").foreach(k => t.blockedFor(k) should not be empty)
   }
 
+  "expiry" should "drop a bounded number of ended blocks per call, and read an ended one as none" in {
+    val c = new Clock
+    val t = throttle(c, perWindow = 1, maxEntries = 1000)
+    (1 to 200).foreach { i => t.recordFailure(s"k$i"); t.recordFailure(s"k$i") }
+    t.storedBlocks shouldBe 200
+    // Every block ends together: one check drops at most ExpiriesPerCall of them, never all 200.
+    c.advance(301 * 1000L)
+    t.blockedFor("k200") shouldBe None
+    t.storedBlocks shouldBe 200 - AuthThrottle.ExpiriesPerCall
+    t.blockedCount shouldBe 0
+    // An ended block still stored never blocks its key, and gives way to a new block of it.
+    t.recordFailure("k200")
+    t.recordFailure("k200") shouldBe true
+    t.blockedFor("k200") shouldBe Some(300)
+    // Later checks finish the drain.
+    (1 to 10).foreach(_ => t.blockedFor("x"))
+    t.storedBlocks shouldBe 1
+  }
+
+  "the window size" should "be refused past MaxAuthFailuresPerWindow" in {
+    an[IllegalArgumentException] should be thrownBy
+      throttle(new Clock, perWindow = ai.starlake.quack.RestEdgeConfig.MaxAuthFailuresPerWindow + 1)
+    an[IllegalArgumentException] should be thrownBy throttle(new Clock, perWindow = 0)
+    throttle(new Clock, perWindow = ai.starlake.quack.RestEdgeConfig.MaxAuthFailuresPerWindow)
+      .recordFailure("a") shouldBe false
+  }
+
   "a block" should "be reported exactly once when concurrent failures cross the allowance" in
     (1 to 50).foreach { round =>
       val c      = new Clock
