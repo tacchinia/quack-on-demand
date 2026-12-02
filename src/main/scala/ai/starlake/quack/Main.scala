@@ -394,6 +394,9 @@ object Main extends IOApp with LazyLogging:
       .validate(restCfgResolved, edgeCfg.resumeHoldTimeoutSec)
       .left
       .foreach(msg => sys.error(msg))
+    // On stderr, not the logger, whose default level is ERROR: behind a proxy the edge trusts, an
+    // empty QOD_DATA_EDGE_TRUSTED_PROXIES puts every client under one throttle key.
+    restCfgResolved.noTrustedProxiesWarning.foreach(w => System.err.println(w))
 
     // Lockout enabled with no SMTP relay would strand a locked-out user with no way
     // back in. Pure check, no DB/network required, so it runs before the Postgres
@@ -2063,7 +2066,10 @@ object Main extends IOApp with LazyLogging:
             resolveOidc = new ai.starlake.quack.edge.rest.RestOidc(
               tenantId = t => sup.getTenant(t).map(_.id),
               providerFor = tenantOidcRegistry.forTenant,
-              findUser = (t, u) => sup.findUserForLogin(t, u)
+              findUser = (t, u) => sup.findUserForLogin(t, u),
+              // A disabled tenant's tokens are refused like a PAT of its users (PatAuthenticator).
+              tenantDisabled = sup.tenantDisabled,
+              maxVerificationsPerTenant = restCfgResolved.oidcVerificationsPerTenant
             ).resolve,
             metrics = restMetrics,
             throttle = Some(throttle),

@@ -227,7 +227,7 @@ final class RestEdgeHandlers(
     /** Bearer JWTs of the path tenant's own OIDC provider ([[RestOidc.resolve]]); PATs only when
       * left out.
       */
-    resolveOidc: (String, String) => Option[RestPrincipal] = RestAuth.NoOidc,
+    resolveOidc: RestAuth.OidcResolver = RestAuth.NoOidc,
     /** Whether `/rows` offers Parquet; the host probe in production, a seam in specs. */
     parquetAvailable: => Boolean = RestParquetWriter.available,
     /** The edge's Prometheus meters, shared with [[RestEdgeRoutes]], which records only what it
@@ -491,7 +491,9 @@ final class RestEdgeHandlers(
     * A blocked client is answered 429 FIRST, before the header is parsed, the PAT store is asked or
     * a JWT is verified: that work is the load the throttle exists to shed. [[RestEdgeRoutes]] has
     * refused it already; this check covers a block placed while the request was on its way. Every
-    * authentication failure then counts against the client ([[authFailure]]).
+    * authentication failure then counts against the client ([[authFailure]]); the 503 of a JWT its
+    * provider could not judge, or of a tenant whose verifications are all taken ([[RestOidc]]),
+    * says nothing about the token and is not counted.
     */
   private def authenticate(tenant: String, req: RestRequest): Step[RestPrincipal] =
     val attempt =
@@ -507,7 +509,8 @@ final class RestEdgeHandlers(
     attempt.leftSemiflatTap {
       case _: RestError.TooManyAuthFailures =>
         IO(metrics.rejection(RestEdgeInstruments.Rejection.AuthFailures))
-      case _ => IO.unit
+      case RestError.AuthBusy => IO(metrics.rejection(RestEdgeInstruments.Rejection.OidcBusy))
+      case _                  => IO.unit
     }
 
   /** Counts `e` against `client` when it is an authentication failure ([[AuthThrottle.counts]]).

@@ -63,10 +63,17 @@ object RestAuth:
     */
   private val JwsShape = "[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+".r
 
-  /** The JWT resolver of an edge that accepts PATs only. */
-  val NoOidc: (String, String) => Option[RestPrincipal] = (_, _) => None
+  /** A JWT resolver: `(pathTenant, token)` to the principal, the 401, or a 503 that says nothing
+    * about the token (its provider could not judge it, [[RestError.AuthUnavailable]], or too many
+    * of the tenant's tokens are being verified, [[RestError.AuthBusy]]).
+    */
+  type OidcResolver = (String, String) => Either[RestError, RestPrincipal]
 
-  /** The principal behind the request's `Authorization` values, or 401.
+  /** The JWT resolver of an edge that accepts PATs only. */
+  val NoOidc: OidcResolver = (_, _) => Left(RestError.Unauthorized)
+
+  /** The principal behind the request's `Authorization` values, or 401; or, for a JWT only, the
+    * resolver's 503 (never counted by the throttle: [[AuthThrottle.counts]]).
     *
     * `resolvePat` is `PatAuthenticator.resolve` in production: it checks the hash, revocation,
     * expiry and the owner's `enabled` flag, and costs one control-plane lookup, so it only runs on
@@ -78,20 +85,21 @@ object RestAuth:
       authorization: List[String],
       resolvePat: String => Option[PatPrincipal],
       pathTenant: String = "",
-      resolveOidc: (String, String) => Option[RestPrincipal] = NoOidc
+      resolveOidc: OidcResolver = NoOidc
   ): Either[RestError, RestPrincipal] =
     authorization match
       case List(header) =>
         ScimEndpoints
           .stripBearer(header)
           .filter(t => t.getBytes(UTF_8).length <= MaxTokenBytes)
-          .flatMap { t =>
-            if t.startsWith(PatStore.TokenPrefix) then resolvePat(t).map(RestPrincipal.of)
-            else if JwsShape.matches(t) then resolveOidc(pathTenant, t)
-            else None
-          }
-          .filter(_.user.tenant.isDefined)
           .toRight(RestError.Unauthorized)
+          .flatMap { t =>
+            if t.startsWith(PatStore.TokenPrefix) then
+              resolvePat(t).map(RestPrincipal.of).toRight(RestError.Unauthorized)
+            else if JwsShape.matches(t) then resolveOidc(pathTenant, t)
+            else Left(RestError.Unauthorized)
+          }
+          .filterOrElse(_.user.tenant.isDefined, RestError.Unauthorized)
       case _ => Left(RestError.Unauthorized)
 
   /** Tenant binding (mirroring `McpToolArgs.tenantOf`) and the tools axis (checked like `McpRoutes`

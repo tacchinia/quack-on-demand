@@ -1860,7 +1860,7 @@ final case class RestEdgeConfig(
     @field @ConfigField(
       envVar = "QOD_DATA_EDGE_TRUSTED_PROXIES",
       description =
-        "Comma-separated CIDRs (IPv4 or IPv6) of the reverse proxies or load balancers whose X-Forwarded-For the data edge believes when keying its failed-authentication throttle, walked from the right. Empty = believe none: the key is the TCP peer, so behind a proxy every client shares one budget and one client's bad tokens block everyone behind it."
+        "Comma-separated CIDRs (IPv4 or IPv6) of the reverse proxies or load balancers whose X-Forwarded-For the data edge believes when keying its failed-authentication throttle, walked from the right. Empty = believe none: the key is the TCP peer, so behind a proxy every client shares one budget and one client's bad tokens block everyone behind it (boot warns). List only the proxies' own addresses, never a range clients connect from: when every hop is trusted the left-most one is the key, which a client inside a trusted range writes itself, so it could pick another client's key and get it blocked."
     )
     trustedProxies: String = "",
     @field @ConfigField(
@@ -1892,12 +1892,32 @@ final case class RestEdgeConfig(
       description =
         "Data edge requests one principal (tenant and user, whatever the number of their tokens) may have in flight at once, each held until the node work it started has ended; past it 429 too_many_requests. At most QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS, which also bounds the slots of the whole edge (503 edge_busy past it)."
     )
-    maxConcurrentPerUser: Int = 4
+    maxConcurrentPerUser: Int = 4,
+    @field @ConfigField(
+      envVar = "QOD_DATA_EDGE_MAX_OIDC_VERIFICATIONS_PER_TENANT",
+      description =
+        "Bearer JWTs of one tenant the data edge verifies at once; past it 503 auth_unavailable at once (not counted by the failed-auth throttle). Bounds what a slow or hanging identity provider holds of the edge's QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS (capped at that value)."
+    )
+    maxOidcVerificationsPerTenant: Int = 16
 ):
   // `def`s, not vals: ConfigRegistry pairs declared fields with constructor parameters by position.
   /** The parsed `trustedProxies`; empty (trust none) when it does not parse, which boot refuses. */
   def trustedProxyCidrs: List[Cidr] =
     FleetConfig.parseCidrs("QOD_DATA_EDGE_TRUSTED_PROXIES", trustedProxies).getOrElse(Nil)
+
+  /** The boot warning of an enabled edge that trusts no proxy, for `Main` to print on stderr (the
+    * logger's default level is ERROR); None when the edge is off or trusts one.
+    */
+  def noTrustedProxiesWarning: Option[String] =
+    Option.when(enabled && trustedProxyCidrs.isEmpty)(RestEdgeConfig.NoTrustedProxiesWarning)
+
+  /** The per-tenant JWT verification cap in force: `maxOidcVerificationsPerTenant`, never above
+    * `maxConcurrentRequests` (a cap above the edge's own would let one tenant's issuer hold every
+    * permit). Capped rather than refused, so lowering `maxConcurrentRequests` below the default 16
+    * never stops a boot.
+    */
+  def oidcVerificationsPerTenant: Int =
+    math.min(maxOidcVerificationsPerTenant, maxConcurrentRequests)
 
   /** The parsed `corsAllowedOrigins`; off when it does not parse, which boot refuses. */
   def cors: ai.starlake.quack.edge.rest.RestCors =
@@ -1912,6 +1932,23 @@ object RestEdgeConfig:
     * per data statement (`RestPageBudget`).
     */
   val MaxResponseBytes: Long = 64L * 1024 * 1024
+
+  /** The largest `QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW`: the throttle keeps the instants of the
+    * last that many failures per client key, up to `authThrottleMaxEntries` keys, so the value
+    * sizes an array per key (10000 failures: 80 KB a key).
+    */
+  val MaxAuthFailuresPerWindow: Int = 10000
+
+  /** Printed on stderr at boot while the data edge is on and `QOD_DATA_EDGE_TRUSTED_PROXIES` is
+    * empty.
+    */
+  val NoTrustedProxiesWarning: String =
+    "WARNING: the REST data edge is on and QOD_DATA_EDGE_TRUSTED_PROXIES is empty, so its " +
+      "failed-authentication throttle keys every client by its TCP peer. Behind a reverse proxy " +
+      "or load balancer every client then shares one key, and one client's bad tokens get all of " +
+      "them 429 too_many_auth_failures for QOD_DATA_EDGE_AUTH_BLOCK_SEC. Behind a proxy, set " +
+      "QOD_DATA_EDGE_TRUSTED_PROXIES to the proxy's own addresses (CIDRs) and have it send " +
+      "X-Forwarded-For; with clients connecting directly, ignore this."
 
   /** Boot validation, in the `Either[String, Unit]` style of `HaPreconditions.validate`: only the
     * numbers. A disabled edge is never checked, so a stale override on a switched-off block cannot
@@ -1949,6 +1986,10 @@ object RestEdgeConfig:
         ai.starlake.quack.edge.rest.RestCors.parse(cfg.corsAllowedOrigins).left.toOption,
         FleetConfig.parseCidrs("QOD_DATA_EDGE_TRUSTED_PROXIES", cfg.trustedProxies).left.toOption,
         atLeast(cfg.authFailuresPerWindow, 1, "QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW"),
+        Option.when(cfg.authFailuresPerWindow > MaxAuthFailuresPerWindow)(
+          s"QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW must be <= $MaxAuthFailuresPerWindow, got " +
+            cfg.authFailuresPerWindow
+        ),
         atLeast(cfg.authWindowSec, 1, "QOD_DATA_EDGE_AUTH_WINDOW_SEC"),
         atLeast(cfg.authBlockSec, 1, "QOD_DATA_EDGE_AUTH_BLOCK_SEC"),
         atLeast(cfg.authThrottleMaxEntries, 1, "QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES"),
@@ -1957,6 +1998,11 @@ object RestEdgeConfig:
         Option.when(cfg.maxConcurrentPerUser > cfg.maxConcurrentRequests)(
           s"QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER (${cfg.maxConcurrentPerUser}) must be <= " +
             s"QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS (${cfg.maxConcurrentRequests})"
+        ),
+        atLeast(
+          cfg.maxOidcVerificationsPerTenant,
+          1,
+          "QOD_DATA_EDGE_MAX_OIDC_VERIFICATIONS_PER_TENANT"
         ),
         // A stream's deadline runs from the result's arrival; one shorter than the statement wait
         // would end a stream before a buffered page of the same statement would have timed out.

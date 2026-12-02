@@ -32,6 +32,9 @@ class RestOidcSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
 
   private val Audience = "rest-client"
 
+  /** Every refusal: the one 401. */
+  private val Refused = Left(RestError.Unauthorized)
+
   private lazy val acmeProvider =
     new OidcBearerAuthenticator("keycloak", s"${idp.baseUrl}/jwks", idp.issuer, Audience, "role")
 
@@ -84,7 +87,7 @@ class RestOidcSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     b.build()
 
   "resolve" should "map a verified token of the tenant's provider to the provisioned user" in {
-    val p = oidc.resolve("acme", JwtTestSigner.mintRaw(claims())).get
+    val p = oidc.resolve("acme", JwtTestSigner.mintRaw(claims())).toOption.get
     p.user.id shouldBe "u-alice"
     p.patId shouldBe None
     p.restriction shouldBe TokenRestriction.Unrestricted
@@ -96,19 +99,19 @@ class RestOidcSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
 
   it should "hand on the token's own roles only, never the profile's default role" in {
     // No role claim: the profile's `role` is a default that must not stand for a tenant role.
-    val p = oidc.resolve("acme", JwtTestSigner.mintRaw(claims(role = None))).get
+    val p = oidc.resolve("acme", JwtTestSigner.mintRaw(claims(role = None))).toOption.get
     p.jwtRoles shouldBe empty
   }
 
   it should "refuse a token without an exp claim" in {
-    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(exp = None))) shouldBe None
+    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(exp = None))) shouldBe Refused
   }
 
   it should "refuse an expired token, a foreign issuer and a foreign audience" in {
     val past = Some(Instant.now().minus(Duration.ofHours(1)))
-    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(exp = past))) shouldBe None
-    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(issuer = "https://evil"))) shouldBe None
-    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(audience = "other-app"))) shouldBe None
+    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(exp = past))) shouldBe Refused
+    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(issuer = "https://evil"))) shouldBe Refused
+    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(audience = "other-app"))) shouldBe Refused
   }
 
   it should "refuse a token signed by another key, and an unsigned one" in {
@@ -118,50 +121,50 @@ class RestOidcSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       claims()
     )
     forged.sign(new RSASSASigner(rogue.toRSAPrivateKey))
-    oidc.resolve("acme", forged.serialize()) shouldBe None
+    oidc.resolve("acme", forged.serialize()) shouldBe Refused
     val none = JwtTestSigner.unsigned(claims())
-    oidc.resolve("acme", none) shouldBe None
+    oidc.resolve("acme", none) shouldBe Refused
     // With a junk signature segment it still is not a signed token.
-    oidc.resolve("acme", none + "c2ln") shouldBe None
+    oidc.resolve("acme", none + "c2ln") shouldBe Refused
   }
 
   it should "refuse a user that is unprovisioned, disabled or a tenant-less superuser" in {
-    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(sub = "nobody"))) shouldBe None
-    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(sub = "bob"))) shouldBe None
-    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(sub = "root"))) shouldBe None
+    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(sub = "nobody"))) shouldBe Refused
+    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(sub = "bob"))) shouldBe Refused
+    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(sub = "root"))) shouldBe Refused
     // A user of another tenant is not provisioned in this one.
-    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(sub = "gina"))) shouldBe None
+    oidc.resolve("acme", JwtTestSigner.mintRaw(claims(sub = "gina"))) shouldBe Refused
   }
 
   it should "refuse a name taken from an unverified email claim before any user lookup" in {
     looked.clear()
     // No preferred_username: the authenticator names the user by the email claim.
     val unverified = claims(sub = "s-1", extra = Map("email" -> "mallory@example.com"))
-    oidc.resolve("acme", JwtTestSigner.mintRaw(unverified)) shouldBe None
+    oidc.resolve("acme", JwtTestSigner.mintRaw(unverified)) shouldBe Refused
     val notTrue = claims(
       sub = "s-1",
       extra = Map("email" -> "mallory@example.com", "email_verified" -> "True")
     )
-    oidc.resolve("acme", JwtTestSigner.mintRaw(notTrue)) shouldBe None
+    oidc.resolve("acme", JwtTestSigner.mintRaw(notTrue)) shouldBe Refused
     looked shouldBe empty
     // Verified, the same address names the row.
     val verified = claims(
       sub = "s-1",
       extra = Map("email" -> "mallory@example.com", "email_verified" -> true)
     )
-    oidc.resolve("acme", JwtTestSigner.mintRaw(verified)).map(_.user.id) shouldBe Some("u-mail")
+    oidc.resolve("acme", JwtTestSigner.mintRaw(verified)).map(_.user.id) shouldBe Right("u-mail")
     // A preferred_username is a name the IdP assigned: it counts as it is.
     val preferred = claims(
       sub = "s-1",
       extra = Map("preferred_username" -> "alice", "email" -> "mallory@example.com")
     )
-    oidc.resolve("acme", JwtTestSigner.mintRaw(preferred)).map(_.user.id) shouldBe Some("u-alice")
+    oidc.resolve("acme", JwtTestSigner.mintRaw(preferred)).map(_.user.id) shouldBe Right("u-alice")
   }
 
   it should "refuse a blank user name before any user lookup" in {
     looked.clear()
     val blank = claims(sub = "s-1", extra = Map("preferred_username" -> "  "))
-    oidc.resolve("acme", JwtTestSigner.mintRaw(blank)) shouldBe None
+    oidc.resolve("acme", JwtTestSigner.mintRaw(blank)) shouldBe Refused
     looked shouldBe empty
   }
 
@@ -169,10 +172,10 @@ class RestOidcSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
     asked.clear()
     val token = JwtTestSigner.mintRaw(claims(sub = "gina"))
     // globex is registered but has no provider of its own: no fallback to any other provider.
-    oidc.resolve("globex", token) shouldBe None
-    oidc.resolve("no_such_tenant", token) shouldBe None
+    oidc.resolve("globex", token) shouldBe Refused
+    oidc.resolve("no_such_tenant", token) shouldBe Refused
     // The path must name the tenant exactly.
-    oidc.resolve("ACME", JwtTestSigner.mintRaw(claims())) shouldBe None
+    oidc.resolve("ACME", JwtTestSigner.mintRaw(claims())) shouldBe Refused
     asked.toList shouldBe List("globex")
   }
 
@@ -189,7 +192,102 @@ class RestOidcSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll:
       List(s"Bearer ${JwtTestSigner.unsigned(claims())}"),
       _ => None,
       "acme",
-      (_, t) => { seen += t; None }
+      (_, t) => { seen += t; Refused }
     ) shouldBe Left(RestError.Unauthorized)
     seen shouldBe empty
+  }
+
+  "an identity provider outage" should "answer 503 auth_unavailable, never the 401, and not count" in {
+    // A key set nothing serves: the provider cannot judge any token, good or bad.
+    val closedPort = {
+      val s = new java.net.ServerSocket(0);
+      try s.getLocalPort
+      finally s.close()
+    }
+    val down = new OidcBearerAuthenticator(
+      "keycloak",
+      s"http://127.0.0.1:$closedPort/jwks",
+      idp.issuer,
+      Audience,
+      "role"
+    )
+    try
+      val oidcDown = new RestOidc(
+        tenantId = t => Option.when(t == "acme")(t),
+        providerFor = _ => Some(down),
+        findUser = (_, u) => users.find(r => r.username == u && r.tenant.contains("acme"))
+      )
+      // The first ask reads the key set and fails; the next is the rate-limited refresh: both are
+      // the outage.
+      (1 to 3).foreach { _ =>
+        val out = oidcDown.resolve("acme", JwtTestSigner.mintRaw(claims()))
+        out shouldBe Left(RestError.AuthUnavailable)
+        AuthThrottle.counts(out.left.toOption.get) shouldBe false
+      }
+      // Through the edge's intake too: the 503 is not folded into the 401.
+      RestAuth.authenticate(
+        List(s"Bearer ${JwtTestSigner.mintRaw(claims())}"),
+        _ => None,
+        "acme",
+        oidcDown.resolve
+      ) shouldBe Left(RestError.AuthUnavailable)
+      oidcDown.tenantsInFlight shouldBe 0
+    finally down.close()
+  }
+
+  "a disabled tenant" should "have its tokens refused before its provider is asked" in {
+    asked.clear()
+    val disabled = new RestOidc(
+      tenantId = t => Option.when(t == "acme")(t),
+      providerFor = t =>
+        asked += t
+        Some(acmeProvider)
+      ,
+      findUser = (_, u) => users.find(r => r.username == u && r.tenant.contains("acme")),
+      tenantDisabled = _ == "acme"
+    )
+    disabled.resolve("acme", JwtTestSigner.mintRaw(claims())) shouldBe Refused
+    asked shouldBe empty
+    // The same token while the tenant is enabled.
+    oidc.resolve("acme", JwtTestSigner.mintRaw(claims())).map(_.user.id) shouldBe Right("u-alice")
+  }
+
+  "the verification gate" should "fail fast past maxVerificationsPerTenant, per tenant, and empty out" in {
+    import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
+    val entered = new CountDownLatch(2)
+    val release = new CountDownLatch(1)
+    // A provider whose verification hangs, as one waiting on a hanging issuer's key set does.
+    val hanging = new BearerAuthProvider:
+      val name                           = "hanging"
+      def authenticate(token: String)    = Left("unused")
+      override def verify(token: String) =
+        entered.countDown()
+        release.await(10, TimeUnit.SECONDS)
+        ai.starlake.quack.edge.auth.BearerVerdict.Refused("slow")
+    val gated = new RestOidc(
+      tenantId = t => Set("acme", "globex").find(_ == t),
+      providerFor = t => Some(if t == "acme" then hanging else acmeProvider),
+      findUser = (t, u) => users.find(r => r.username == u && r.tenant.contains(t)),
+      maxVerificationsPerTenant = 2
+    )
+    val pool = Executors.newFixedThreadPool(2)
+    try
+      val held =
+        (1 to 2).map(_ => pool.submit(() => gated.resolve("acme", JwtTestSigner.mintRaw(claims()))))
+      entered.await(5, TimeUnit.SECONDS) shouldBe true
+      // acme's two slots are held: the next one fails at once, without asking the provider.
+      gated.resolve("acme", JwtTestSigner.mintRaw(claims())) shouldBe Left(RestError.AuthBusy)
+      AuthThrottle.counts(RestError.AuthBusy) shouldBe false
+      // Another tenant is not held back by acme's issuer.
+      gated.resolve("globex", JwtTestSigner.mintRaw(claims(sub = "gina"))).map(_.user.id) shouldBe
+        Right("u-gina")
+      // An unregistered tenant never takes an entry.
+      gated.resolve("nope", JwtTestSigner.mintRaw(claims())) shouldBe Refused
+      gated.tenantsInFlight shouldBe 1
+      release.countDown()
+      held.foreach(_.get(5, TimeUnit.SECONDS) shouldBe Refused)
+      gated.tenantsInFlight shouldBe 0
+      // Free again.
+      gated.resolve("acme", JwtTestSigner.mintRaw(claims())) shouldBe Refused
+    finally pool.shutdownNow()
   }

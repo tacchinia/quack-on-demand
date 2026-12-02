@@ -45,7 +45,9 @@ object RestEdgeEndpoints:
       "enabled (QOD_DATA_EDGE_ENABLED); expose it through a reverse proxy with one `/data/` " +
       "prefix rule. Auth: `Authorization: Bearer <PAT>` (the token's tools axis must allow " +
       "`rest`) or `Bearer <JWT>` of the tenant's own OIDC provider (it must carry `exp` and name " +
-      "a user provisioned and enabled in the tenant). Parameters: `pool` (default: a read-capable pool of the database), `format` " +
+      "a user provisioned and enabled in the tenant; one its provider cannot judge right " +
+      "now, its key set unreachable or too many of the tenant's tokens being verified, is a " +
+      "503 `auth_unavailable` with `Retry-After`). Parameters: `pool` (default: a read-capable pool of the database), `format` " +
       "(`json` or `csv`, and `arrow` or `parquet` on /rows; else `Accept`, else JSON)."
 
   private val TimeTravelNote =

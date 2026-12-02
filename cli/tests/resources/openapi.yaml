@@ -4506,9 +4506,11 @@ paths:
         one `/data/` prefix rule. Auth: `Authorization: Bearer <PAT>` (the token''s
         tools axis must allow `rest`) or `Bearer <JWT>` of the tenant''s own OIDC
         provider (it must carry `exp` and name a user provisioned and enabled in the
-        tenant). Parameters: `pool` (default: a read-capable pool of the database),
-        `format` (`json` or `csv`, and `arrow` or `parquet` on /rows; else `Accept`,
-        else JSON).'
+        tenant; one its provider cannot judge right now, its key set unreachable or
+        too many of the tenant''s tokens being verified, is a 503 `auth_unavailable`
+        with `Retry-After`). Parameters: `pool` (default: a read-capable pool of the
+        database), `format` (`json` or `csv`, and `arrow` or `parquet` on /rows; else
+        `Accept`, else JSON).'
       operationId: getDataV1TenantTenantDatabaseTenantdbSchemas
       parameters:
       - name: tenant
@@ -4561,9 +4563,11 @@ paths:
         one `/data/` prefix rule. Auth: `Authorization: Bearer <PAT>` (the token''s
         tools axis must allow `rest`) or `Bearer <JWT>` of the tenant''s own OIDC
         provider (it must carry `exp` and name a user provisioned and enabled in the
-        tenant). Parameters: `pool` (default: a read-capable pool of the database),
-        `format` (`json` or `csv`, and `arrow` or `parquet` on /rows; else `Accept`,
-        else JSON).'
+        tenant; one its provider cannot judge right now, its key set unreachable or
+        too many of the tenant''s tokens being verified, is a 503 `auth_unavailable`
+        with `Retry-After`). Parameters: `pool` (default: a read-capable pool of the
+        database), `format` (`json` or `csv`, and `arrow` or `parquet` on /rows; else
+        `Accept`, else JSON).'
       operationId: getDataV1TenantTenantDatabaseTenantdbSchemasSchemaTables
       parameters:
       - name: tenant
@@ -4620,12 +4624,14 @@ paths:
         expose it through a reverse proxy with one `/data/` prefix rule. Auth: `Authorization:
         Bearer <PAT>` (the token''s tools axis must allow `rest`) or `Bearer <JWT>`
         of the tenant''s own OIDC provider (it must carry `exp` and name a user provisioned
-        and enabled in the tenant). Parameters: `pool` (default: a read-capable pool
-        of the database), `format` (`json` or `csv`, and `arrow` or `parquet` on /rows;
-        else `Accept`, else JSON). DuckLake tables only: at most one of `asOf` (snapshot
-        id), `asOfTag`, `asOfTs` (ISO-8601); the pinned snapshot comes back in `X-QoD-Snapshot`.
-        A view is read at the current state, with no `X-QoD-Snapshot`, and `asOf*`
-        on it is a 400 `invalid_selector`.'
+        and enabled in the tenant; one its provider cannot judge right now, its key
+        set unreachable or too many of the tenant''s tokens being verified, is a 503
+        `auth_unavailable` with `Retry-After`). Parameters: `pool` (default: a read-capable
+        pool of the database), `format` (`json` or `csv`, and `arrow` or `parquet`
+        on /rows; else `Accept`, else JSON). DuckLake tables only: at most one of
+        `asOf` (snapshot id), `asOfTag`, `asOfTs` (ISO-8601); the pinned snapshot
+        comes back in `X-QoD-Snapshot`. A view is read at the current state, with
+        no `X-QoD-Snapshot`, and `asOf*` on it is a 400 `invalid_selector`.'
       operationId: getDataV1TenantTenantDatabaseTenantdbSchemasSchemaTablesTable
       parameters:
       - name: tenant
@@ -4701,12 +4707,14 @@ paths:
         expose it through a reverse proxy with one `/data/` prefix rule. Auth: `Authorization:
         Bearer <PAT>` (the token''s tools axis must allow `rest`) or `Bearer <JWT>`
         of the tenant''s own OIDC provider (it must carry `exp` and name a user provisioned
-        and enabled in the tenant). Parameters: `pool` (default: a read-capable pool
-        of the database), `format` (`json` or `csv`, and `arrow` or `parquet` on /rows;
-        else `Accept`, else JSON). DuckLake tables only: at most one of `asOf` (snapshot
-        id), `asOfTag`, `asOfTs` (ISO-8601); the pinned snapshot comes back in `X-QoD-Snapshot`.
-        A view is read at the current state, with no `X-QoD-Snapshot`, and `asOf*`
-        on it is a 400 `invalid_selector`.'
+        and enabled in the tenant; one its provider cannot judge right now, its key
+        set unreachable or too many of the tenant''s tokens being verified, is a 503
+        `auth_unavailable` with `Retry-After`). Parameters: `pool` (default: a read-capable
+        pool of the database), `format` (`json` or `csv`, and `arrow` or `parquet`
+        on /rows; else `Accept`, else JSON). DuckLake tables only: at most one of
+        `asOf` (snapshot id), `asOfTag`, `asOfTs` (ISO-8601); the pinned snapshot
+        comes back in `X-QoD-Snapshot`. A view is read at the current state, with
+        no `X-QoD-Snapshot`, and `asOf*` on it is a 400 `invalid_selector`.'
       operationId: getDataV1TenantTenantDatabaseTenantdbSchemasSchemaTablesTableRows
       parameters:
       - name: tenant

@@ -284,6 +284,7 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
       catalog: DuckLakeCatalogReader = reader,
       pageBudget: RestPageBudget = RestPageBudget.Unbounded,
       oidc: Map[(String, String), RestPrincipal] = Map.empty,
+      oidcResolver: Option[RestAuth.OidcResolver] = None,
       parquet: Boolean = true,
       metrics: RestEdgeInstruments = RestEdgeInstruments.noop,
       throttle: Option[AuthThrottle] = None,
@@ -315,7 +316,8 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
         tags,
         stmtTimeout = stmtTimeout,
         pageBudget = pageBudget,
-        resolveOidc = (t, jwt) => oidc.get((t, jwt)),
+        resolveOidc =
+          oidcResolver.getOrElse((t, jwt) => oidc.get((t, jwt)).toRight(RestError.Unauthorized)),
         parquetAvailable = parquet,
         metrics = metrics,
         throttle = throttle,
@@ -2189,6 +2191,30 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
       (1 to 200).map(i => errOf(rowsAs(fx, s"qod_pat_guess$i", s"10.0.${i / 250}.${i % 250}"))._1)
     statuses.distinct shouldBe Vector(StatusCode.Unauthorized)
     okOf(rowsAs(fx, Token, "c4"))
+  }
+
+  it should "answer 503 auth_unavailable to a JWT its provider could not judge, never counted" in {
+    // One failure allowed per window: a single counted refusal would block the client.
+    val t = new AuthThrottle(1, 60, 300, maxEntries = 100, clock = () => 0L)
+    for e <- List(RestError.AuthUnavailable, RestError.AuthBusy) do
+      val fx = fixture(throttle = Some(t), oidcResolver = Some((_, _) => Left(e)))
+      (1 to 5).foreach { _ =>
+        val (status, headers, body) = errOf(
+          fx.handlers
+            .rows(
+              "acme",
+              "acme_lake",
+              "main",
+              "customer",
+              req(auth = List(s"Bearer $Jwt"), client = "c-idp")
+            )
+            .unsafeRunSync()
+        )
+        (status, body.error) shouldBe (StatusCode.ServiceUnavailable, "auth_unavailable")
+        header(headers, "Retry-After") shouldBe Some(RestResponses.RetryAfterSec.toString)
+      }
+      fx.calls shouldBe empty
+    t.blockedFor("c-idp") shouldBe None
   }
 
   it should "use the throttle it is given, the one the routes check" in {

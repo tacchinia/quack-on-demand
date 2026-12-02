@@ -80,6 +80,25 @@ enum RestError(val status: StatusCode, val code: String, val message: String):
         "too_many_requests",
         "too many concurrent requests, retry shortly"
       )
+  // The path tenant's identity provider could not judge a bearer JWT (its key set unreachable,
+  // malformed or its refresh rate-limited): retryable, and never counted by the throttle, since
+  // every client of the tenant meets it at once. Same code as the admin REST API's password check
+  // that could not run.
+  case AuthUnavailable
+      extends RestError(
+        StatusCode.ServiceUnavailable,
+        "auth_unavailable",
+        "the identity provider could not be reached, retry shortly"
+      )
+  // The path tenant already has `maxOidcVerificationsPerTenant` bearer JWTs being verified: its
+  // provider is slow, and the edge fails fast rather than let one tenant's issuer hold the edge's
+  // permits. Retryable, not counted by the throttle.
+  case AuthBusy
+      extends RestError(
+        StatusCode.ServiceUnavailable,
+        "auth_unavailable",
+        "too many tokens of this tenant are being verified, retry shortly"
+      )
   // Node exception text is never passed through; the handler appends the request id.
   case UpstreamError extends RestError(StatusCode.BadGateway, "upstream_error", "upstream error")
 

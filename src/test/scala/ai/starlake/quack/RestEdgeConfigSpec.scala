@@ -176,6 +176,40 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
       .maxConcurrentPerUser shouldBe 2
   }
 
+  it should "refuse a failure allowance past its bound, and a JWT verification cap out of range" in {
+    val on = defaults.copy(enabled = true)
+    defaults.maxOidcVerificationsPerTenant shouldBe 16
+    def refusal(cfg: RestEdgeConfig) =
+      RestEdgeConfig.validate(cfg, hold).left.toOption.getOrElse("")
+    refusal(on.copy(authFailuresPerWindow = RestEdgeConfig.MaxAuthFailuresPerWindow + 1)) should
+      include(s"QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW must be <= 10000")
+    RestEdgeConfig.validate(on.copy(authFailuresPerWindow = 10000), hold) shouldBe Right(())
+    refusal(on.copy(maxOidcVerificationsPerTenant = 0)) should
+      include("QOD_DATA_EDGE_MAX_OIDC_VERIFICATIONS_PER_TENANT must be >= 1")
+    // Above the edge's own cap it is capped there, never refused: a lowered
+    // maxConcurrentRequests keeps booting with the default.
+    val capped = on.copy(maxConcurrentRequests = 8, maxConcurrentPerUser = 4)
+    RestEdgeConfig.validate(capped, hold) shouldBe Right(())
+    capped.oidcVerificationsPerTenant shouldBe 8
+    on.oidcVerificationsPerTenant shouldBe 16
+    ConfigSource
+      .string("quack-data-edge { maxOidcVerificationsPerTenant = 3 }")
+      .withFallback(ConfigSource.default)
+      .at("quack-data-edge")
+      .loadOrThrow[RestEdgeConfig]
+      .maxOidcVerificationsPerTenant shouldBe 3
+  }
+
+  it should "warn at boot while the edge is on and trusts no proxy" in {
+    defaults.noTrustedProxiesWarning shouldBe None // off: nothing to say
+    val w = defaults.copy(enabled = true).noTrustedProxiesWarning
+    w shouldBe Some(RestEdgeConfig.NoTrustedProxiesWarning)
+    w.get should include("QOD_DATA_EDGE_TRUSTED_PROXIES")
+    w.get should include("X-Forwarded-For")
+    defaults.copy(enabled = true, trustedProxies = "10.0.0.0/8").noTrustedProxiesWarning shouldBe
+      None
+  }
+
   it should "read the throttle keys as camelCase overrides" in {
     val c = ConfigSource
       .string(
