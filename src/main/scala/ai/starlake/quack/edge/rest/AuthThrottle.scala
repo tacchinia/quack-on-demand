@@ -84,17 +84,24 @@ final class AuthThrottle(
   private val blocked = mutable.HashMap.empty[String, Long]
   private val byEnd   = mutable.TreeSet.empty[(Long, String)]
 
+  // `blocked.size`, written under its lock and read without it: with no block stored, which is
+  // the usual state, a request's check takes no lock at all.
+  @volatile private var stored = 0
+
   /** Seconds left on the key's block (rounded up, at least 1), or None when it is not blocked. Runs
     * on every request under `/data/`, on a compute thread: it drops at most
     * [[AuthThrottle.ExpiriesPerCall]] ended blocks, so its hold on the lock is bounded whatever the
     * number of blocks ending together, and reads a block that ended but is still stored as none.
+    * With no block stored it takes no lock.
     */
   def blockedFor(key: String): Option[Int] =
-    val now = clock()
-    blocked.synchronized {
-      expire(now)
-      blocked.get(key).filter(_ > now).map(end => math.max(1L, (end - now + 999) / 1000).toInt)
-    }
+    if stored == 0 then None
+    else
+      val now = clock()
+      blocked.synchronized {
+        expire(now)
+        blocked.get(key).filter(_ > now).map(end => math.max(1L, (end - now + 999) / 1000).toInt)
+      }
 
   /** Counts one authentication failure of `key`; true when this very failure blocked it. A key that
     * is already blocked is not counted again (its requests never reach authentication). When
@@ -141,6 +148,8 @@ final class AuthThrottle(
       val end = now + blockMs
       blocked.update(key, end)
       byEnd.add((end, key))
+      stored = blocked.size
+      true
     }
   }
 
@@ -156,6 +165,7 @@ final class AuthThrottle(
       byEnd.remove(first)
       blocked.remove(first._2)
       left -= 1
+    stored = blocked.size
 
 object AuthThrottle extends LazyLogging:
 

@@ -158,6 +158,17 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
     RestEdgeConfig.validate(defaults.copy(trustedProxies = "nope"), hold) shouldBe Right(())
   }
 
+  it should "refuse a trusted proxy list that trusts every address" in {
+    // Any client could then write its own throttle key in X-Forwarded-For.
+    val on = defaults.copy(enabled = true)
+    for raw <- List("0.0.0.0/0", "::/0", "10.0.0.0/8, 0.0.0.0/0") do
+      withClue(raw) {
+        val msg = RestEdgeConfig.validate(on.copy(trustedProxies = raw), hold).left.toOption
+        msg.getOrElse("") should include("QOD_DATA_EDGE_TRUSTED_PROXIES must not hold a /0 range")
+      }
+    RestEdgeConfig.validate(on.copy(trustedProxies = "0.0.0.0/1"), hold) shouldBe Right(())
+  }
+
   it should "refuse a per-user cap above the edge's in-flight cap" in {
     val on  = defaults.copy(enabled = true, maxConcurrentRequests = 8)
     val msg = RestEdgeConfig

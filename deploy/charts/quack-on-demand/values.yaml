@@ -381,7 +381,7 @@ dataEdge:
   # address, and one client's bad tokens block them all. List only the
   # proxies' own addresses, never a range clients connect from: a client
   # inside a trusted range writes the left-most X-Forwarded-For hop, which is
-  # then its key. Required while dataEdge.enabled and ingress.enabled are both
+  # then its key; the manager refuses a /0 range. Required while dataEdge.enabled and ingress.enabled are both
   # set (the chart refuses to render without it). (QOD_DATA_EDGE_TRUSTED_PROXIES)
   trustedProxies: ""
   # A client failing authentication more than failuresPerWindow [20] times
@@ -408,6 +408,20 @@ dataEdge:
   # runs an in-process DuckDB with 64 MB outside the JVM heap.
   # (QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET)
   maxConcurrentParquet: ""
+  # Rows of a /rows page when the request names no limit [1000], the most a
+  # request may ask for [100000], and the bytes a page may hold [16777216, at
+  # most 67108864]; a page is cut at a row boundary at the byte cap.
+  # (QOD_DATA_EDGE_DEFAULT_LIMIT / _MAX_ROWS / _MAX_RESPONSE_BYTES)
+  defaultLimit: ""
+  maxRows: ""
+  maxResponseBytes: ""
+  # Longest wait for a statement's result, in seconds [90]; must exceed
+  # PROXY_RESUME_HOLD_TIMEOUT_SEC [60]. (QOD_DATA_EDGE_STMT_TIMEOUT_SEC)
+  stmtTimeoutSec: ""
+  # Requests the edge answers at once [256]; 503 edge_busy past it, so data
+  # traffic cannot take all of the manager port's work.
+  # (QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS)
+  maxConcurrentRequests: ""
   # Longest a streamed Arrow or Parquet answer may run once its result has
   # arrived, in seconds [600]; at least QOD_DATA_EDGE_STMT_TIMEOUT_SEC. An
   # Ingress or proxy read timeout must allow for it. (QOD_DATA_EDGE_MAX_STREAM_SEC)

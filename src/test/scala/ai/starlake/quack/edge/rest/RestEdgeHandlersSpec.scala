@@ -2220,9 +2220,14 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
 
   it should "answer 503 auth_unavailable to a JWT its provider could not judge, never counted" in {
     // One failure allowed per window: a single counted refusal would block the client.
-    val t = new AuthThrottle(1, 60, 300, maxEntries = 100, clock = () => 0L)
+    val t   = new AuthThrottle(1, 60, 300, maxEntries = 100, clock = () => 0L)
+    val reg = meters()
     for e <- List(RestError.AuthUnavailable, RestError.AuthBusy) do
-      val fx = fixture(throttle = Some(t), oidcResolver = Some((_, _) => Left(e)))
+      val fx = fixture(
+        throttle = Some(t),
+        oidcResolver = Some((_, _) => Left(e)),
+        metrics = new RestEdgeInstruments(reg)
+      )
       (1 to 5).foreach { _ =>
         val (status, headers, body) = errOf(
           fx.handlers
@@ -2240,6 +2245,9 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
       }
       fx.calls shouldBe empty
     t.blockedFor("c-idp") shouldBe None
+    // Each has a reason of its own: a provider's outage is told from the edge's own gate.
+    rejections(reg, "auth_unavailable") shouldBe 5.0
+    rejections(reg, "oidc_busy") shouldBe 5.0
   }
 
   it should "use the throttle it is given, the one the routes check" in {

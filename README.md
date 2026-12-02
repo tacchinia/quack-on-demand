@@ -447,7 +447,7 @@ Every scalar in `application.conf` accepts a matching `QOD_*` env-var override. 
 | Admin password | `QOD_ADMIN_PASSWORD` | none; used on first boot only (`qod start` / `qod serve` prompt for it). The Docker launchers default it to `admin` (`ADMIN_PASSWORD`) |
 | Metastore password | `QOD_PG_PASSWORD` | `azizam` (change!) |
 | Read-only REST data edge (`/data/v1` on the manager port) | `QOD_DATA_EDGE_ENABLED` | `false` |
-| Data edge: proxies whose `X-Forwarded-For` is believed | `QOD_DATA_EDGE_TRUSTED_PROXIES` | empty (the TCP peer) |
+| Data edge: proxies whose `X-Forwarded-For` is believed (a /0 range is refused at boot) | `QOD_DATA_EDGE_TRUSTED_PROXIES` | empty (the TCP peer) |
 | Data edge: browser origins allowed cross-origin | `QOD_DATA_EDGE_CORS_ALLOWED_ORIGINS` | empty (CORS off) |
 | Data edge: failed authentications before a block (at most 10000) / window / block length (s) / keys tracked | `QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW` / `QOD_DATA_EDGE_AUTH_WINDOW_SEC` / `QOD_DATA_EDGE_AUTH_BLOCK_SEC` / `QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES` | `20` / `60` / `300` / `100000` |
 | Data edge: requests in flight per user / whole edge | `QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER` / `QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS` | `4` / `256` |

@@ -1860,7 +1860,7 @@ final case class RestEdgeConfig(
     @field @ConfigField(
       envVar = "QOD_DATA_EDGE_TRUSTED_PROXIES",
       description =
-        "Comma-separated CIDRs (IPv4 or IPv6) of the reverse proxies or load balancers whose X-Forwarded-For the data edge believes when keying its failed-authentication throttle, walked from the right. Empty = believe none: the key is the TCP peer, so behind a proxy every client shares one budget and one client's bad tokens block everyone behind it (boot warns). List only the proxies' own addresses, never a range clients connect from: when every hop is trusted the left-most one is the key, which a client inside a trusted range writes itself, so it could pick another client's key and get it blocked."
+        "Comma-separated CIDRs (IPv4 or IPv6) of the reverse proxies or load balancers whose X-Forwarded-For the data edge believes when keying its failed-authentication throttle, walked from the right. Empty = believe none: the key is the TCP peer, so behind a proxy every client shares one budget and one client's bad tokens block everyone behind it (boot warns). List only the proxies' own addresses, never a range clients connect from: when every hop is trusted the left-most one is the key, which a client inside a trusted range writes itself, so it could pick another client's key and get it blocked. A /0 range (0.0.0.0/0, ::/0) is refused at boot."
     )
     trustedProxies: String = "",
     @field @ConfigField(
@@ -1985,6 +1985,12 @@ object RestEdgeConfig:
         atLeast(cfg.maxConcurrentParquet, 1, "QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET"),
         ai.starlake.quack.edge.rest.RestCors.parse(cfg.corsAllowedOrigins).left.toOption,
         FleetConfig.parseCidrs("QOD_DATA_EDGE_TRUSTED_PROXIES", cfg.trustedProxies).left.toOption,
+        // Trusting every address lets any client write its own throttle key in X-Forwarded-For,
+        // so the throttle would bind nobody.
+        Option.when(cfg.trustedProxyCidrs.exists(_.isEverything))(
+          "QOD_DATA_EDGE_TRUSTED_PROXIES must not hold a /0 range (0.0.0.0/0, ::/0): it would " +
+            "trust every client's X-Forwarded-For; list the proxies' own addresses"
+        ),
         atLeast(cfg.authFailuresPerWindow, 1, "QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW"),
         Option.when(cfg.authFailuresPerWindow > MaxAuthFailuresPerWindow)(
           s"QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW must be <= $MaxAuthFailuresPerWindow, got " +

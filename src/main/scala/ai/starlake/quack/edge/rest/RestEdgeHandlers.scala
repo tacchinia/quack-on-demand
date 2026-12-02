@@ -516,7 +516,9 @@ final class RestEdgeHandlers(
       case _: RestError.TooManyAuthFailures =>
         IO(metrics.rejection(RestEdgeInstruments.Rejection.AuthFailures))
       case RestError.AuthBusy => IO(metrics.rejection(RestEdgeInstruments.Rejection.OidcBusy))
-      case _                  => IO.unit
+      case RestError.AuthUnavailable =>
+        IO(metrics.rejection(RestEdgeInstruments.Rejection.AuthUnavailable))
+      case _ => IO.unit
     }
 
   /** Counts `e` against `client` when it is an authentication failure ([[AuthThrottle.counts]]).
@@ -1130,7 +1132,10 @@ final class RestEdgeHandlers(
         case (false, _)                          => IO.unit
       }
       .flatMap { owned =>
-        if owned then enc.bytes.interruptWhen(expired)
+        // Cut to the size of one write before the deadline's check, which runs between chunks: a
+        // client reading slowly is then held to the deadline within one write, not one batch.
+        if owned then
+          enc.bytes.chunkLimit(RestEdgeRoutes.WriteChunkBytes).unchunks.interruptWhen(expired)
         else fs2.Stream.raiseError[IO](new IllegalStateException("result already released"))
       }
       .handleErrorWith(t =>

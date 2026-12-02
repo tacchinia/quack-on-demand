@@ -59,6 +59,21 @@ data:
   QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES: {{ if kindIs "float64" . }}{{ . | int64 | quote }}{{ else }}{{ . | quote }}{{ end }}
   {{- end }}
   {{- end }}
+  {{- with .Values.dataEdge.defaultLimit }}
+  QOD_DATA_EDGE_DEFAULT_LIMIT: {{ if kindIs "float64" . }}{{ . | int64 | quote }}{{ else }}{{ . | quote }}{{ end }}
+  {{- end }}
+  {{- with .Values.dataEdge.maxRows }}
+  QOD_DATA_EDGE_MAX_ROWS: {{ if kindIs "float64" . }}{{ . | int64 | quote }}{{ else }}{{ . | quote }}{{ end }}
+  {{- end }}
+  {{- with .Values.dataEdge.maxResponseBytes }}
+  QOD_DATA_EDGE_MAX_RESPONSE_BYTES: {{ if kindIs "float64" . }}{{ . | int64 | quote }}{{ else }}{{ . | quote }}{{ end }}
+  {{- end }}
+  {{- with .Values.dataEdge.stmtTimeoutSec }}
+  QOD_DATA_EDGE_STMT_TIMEOUT_SEC: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.dataEdge.maxConcurrentRequests }}
+  QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS: {{ . | quote }}
+  {{- end }}
   {{- with .Values.dataEdge.maxConcurrentPerUser }}
   QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER: {{ . | quote }}
   {{- end }}

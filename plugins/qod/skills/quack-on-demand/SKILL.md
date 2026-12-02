@@ -2887,7 +2887,7 @@ Things to know:
 - **Metrics.** `/metrics` carries `qod_data_edge_requests_total{route,format,status}`,
   `qod_data_edge_request_seconds{route,format}` (to the end of a streamed body),
   `qod_data_edge_rejections_total{reason}` (`edge_busy`, `auth_failures`, `user_cap`,
-  `parquet_cap`, `oidc_busy`) and `qod_data_edge_stream_aborts_total{route,format}` (streamed bodies cut,
+  `parquet_cap`, `oidc_busy`, `auth_unavailable`) and `qod_data_edge_stream_aborts_total{route,format}` (streamed bodies cut,
   abandoned by their client, or never started). No tenant or principal label.
 - **Expose only `/data/`, through a reverse proxy that keeps volumetric rate limits.** The
   edge shares the manager port with the admin API (`/api`),

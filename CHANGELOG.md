@@ -79,7 +79,7 @@
 - **Prometheus meters for the REST data edge** (starlake-ai/qod#120, slice 2):
   `qod_data_edge_requests_total{route,format,status}`, `qod_data_edge_request_seconds{route,format}`
   (to the end of a streamed body), `qod_data_edge_rejections_total{reason}` (`edge_busy`,
-  `auth_failures`, `user_cap`, `parquet_cap`, `oidc_busy`) and
+  `auth_failures`, `user_cap`, `parquet_cap`, `oidc_busy`, `auth_unavailable`) and
   `qod_data_edge_stream_aborts_total{route,format}`,
   every label from a fixed vocabulary (no tenant, path or principal).
 
@@ -94,7 +94,7 @@
   The client key is the TCP peer, or, from a peer in `QOD_DATA_EDGE_TRUSTED_PROXIES` (CIDRs),
   the right-most untrusted `X-Forwarded-For` hop; IPv6 is keyed per /64. List only the proxies'
   own addresses there: a client inside a trusted range writes the left-most hop, which becomes its
-  key when every hop is trusted. While the edge is on and the list is empty, boot prints a warning
+  key when every hop is trusted, and boot refuses a /0 range (`0.0.0.0/0`, `::/0`). While the edge is on and the list is empty, boot prints a warning
   on stderr, and the first request carrying `X-Forwarded-For` from a peer outside the list prints
   one more. Each user (all their
   tokens together) holds at most `QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER` (4, at most
@@ -102,7 +102,8 @@
   has ended (a statement past its `504`, a streamed body), `429 too_many_requests` with
   `Retry-After: 1` past it; a full edge stays `503 edge_busy`. Both are per replica. The Helm chart
   gains `dataEdge.corsAllowedOrigins`, `trustedProxies`, `authThrottle.*`, `maxConcurrentPerUser`,
-  `maxOidcVerificationsPerTenant`, `maxConcurrentParquet` and `maxStreamSec`, empty by default (the manager's defaults apply), and
+  `maxOidcVerificationsPerTenant`, `maxConcurrentParquet`, `maxStreamSec`, `defaultLimit`, `maxRows`,
+  `maxResponseBytes`, `stmtTimeoutSec` and `maxConcurrentRequests`, empty by default (the manager's defaults apply), and
   the README's nginx example passes `X-Forwarded-For`, `OPTIONS` for CORS and a read timeout
   sized for streams.
 
