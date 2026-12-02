@@ -456,6 +456,19 @@ final class Connection private[adapter] (
   * which is exactly the kind of tangle we are removing from the embedded-DuckDB path. Owning the
   * chain in Scala keeps the IO boundary explicit.
   */
+/** A reader whose batches (its root, its dictionaries) a consumer can keep past a `close` from
+  * another thread. A consumer that uses the root outside `loadNextBatch` (it slices it, serialises
+  * its dictionaries, hands it to a native scan) retains them for as long as it does: a close in the
+  * meantime still ends the reads and disconnects, and the batches go with the last release.
+  */
+trait RetainedBatches:
+
+  /** Keeps the batches until [[releaseBatchesRetained]]; raises once they are gone. */
+  def retainBatches(): Unit
+
+  /** Gives back one [[retainBatches]]; the batches go if the reader was closed meanwhile. */
+  def releaseBatchesRetained(): Unit
+
 private[adapter] final class ChainedQuackArrowReader(
     allocator: BufferAllocator,
     initial: ArrowReader,
@@ -463,6 +476,7 @@ private[adapter] final class ChainedQuackArrowReader(
     closeSync: () => Unit,
     initialNeedsMoreFetch: Boolean
 ) extends ArrowReader(allocator)
+    with RetainedBatches
     with LazyLogging:
 
   private val currentRef: AtomicReference[ArrowReader] = AtomicReference(initial)
@@ -476,10 +490,27 @@ private[adapter] final class ChainedQuackArrowReader(
   // stalled read to return by closing the result under it. That close must not release `out` or a
   // child the read is still using (a FETCH answered after it would import a child nobody closes,
   // loaded into a freed root), so it only marks the reader closed and disconnects; the reading
-  // thread releases them once its read returns. `reading` is guarded by `readLock`.
+  // thread releases them once its read returns. Nor may it release them under a consumer that
+  // retained them (`retainBatches`: it is using the root or the dictionaries outside a read); the
+  // last release does. `reading` and `retained` are guarded by `readLock`.
   private val readLock        = new Object
   private var reading         = false
+  private var retained        = 0
   private val batchesReleased = AtomicBoolean(false)
+
+  override def retainBatches(): Unit =
+    readLock.synchronized {
+      if batchesReleased.get() || (closed.get() && !reading && retained == 0) then
+        throw new IllegalStateException("result closed before its end")
+      retained += 1
+    }
+
+  override def releaseBatchesRetained(): Unit =
+    val last = readLock.synchronized {
+      if retained > 0 then retained -= 1
+      closed.get() && !reading && retained == 0
+    }
+    if last then releaseBatches()
 
   // Set once a read found the end of the result (the last child drained and no FETCH pending). A
   // reader closed BEFORE that (an admin kill, a revoked token, a forced read) fails every later
@@ -533,7 +564,7 @@ private[adapter] final class ChainedQuackArrowReader(
       finally
         val closedMeanwhile = readLock.synchronized {
           reading = false
-          closed.get()
+          closed.get() && retained == 0
         }
         if closedMeanwhile then releaseBatches()
     // A batch loaded into a root released since is no batch; the end found is still the end.
@@ -598,15 +629,16 @@ private[adapter] final class ChainedQuackArrowReader(
 
   override def close(closeReadSource: Boolean): Unit =
     if closed.compareAndSet(false, true) then
-      // A read in progress releases the batches itself when it returns.
-      if readLock.synchronized(!reading) then releaseBatches()
+      // A read in progress releases the batches itself when it returns, and a consumer that
+      // retained them when it gives them back.
+      if readLock.synchronized(!reading && retained == 0) then releaseBatches()
       if closeReadSource then
         try closeSync()
         catch case _: Throwable => ()
 
-  /** Once, with no read in progress. Releases the stable root first: it holds a reference to the
-    * last loaded batch's buffers (shared from the current child), so it must drop that reference
-    * before (or alongside) the child's own release.
+  /** Once, with no read in progress and nothing retained. Releases the stable root first: it holds
+    * a reference to the last loaded batch's buffers (shared from the current child), so it must
+    * drop that reference before (or alongside) the child's own release.
     */
   private def releaseBatches(): Unit =
     if batchesReleased.compareAndSet(false, true) then
