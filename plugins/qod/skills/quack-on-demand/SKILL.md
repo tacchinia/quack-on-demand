@@ -2841,11 +2841,21 @@ Things to know:
   `rest`) more than `QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW` (20) times within
   `QOD_DATA_EDGE_AUTH_WINDOW_SEC` (60 s) is blocked for `QOD_DATA_EDGE_AUTH_BLOCK_SEC` (300 s):
   every request from it, a valid token's and a CORS preflight included, gets 429 with
-  `Retry-After` (the seconds left), before any credential is looked at. A success does not
-  reset the count; `acl_denied`, 404 and 400 answers never count; it never locks an account
+  `Retry-After` (the seconds left), before any credential is looked at (a browser reports a
+  blocked preflight as a CORS failure, not as the 429). A success does not
+  reset the count; `acl_denied`, 404 and 400 answers never count, nor does a 503
+  `auth_unavailable`; it never locks an account
   (`QOD_AUTH_LOCKOUT_*` is unrelated). Each block is audited once as `auth.rest.throttled`
   (origin `rest-data`, rate-limited) with a WARN in the manager log.
-  `QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES` (100000) client keys are tracked.
+  `QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES` (100000) client keys are tracked, and
+  `QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW` is at most 10000.
+- **OIDC bearer outages (503 `auth_unavailable`).** A JWT whose tenant provider cannot be
+  read right now (its key set unreachable or malformed) answers 503 `auth_unavailable` with
+  `Retry-After`, not 401, and is not counted by the throttle. So does a JWT arriving while
+  `QOD_DATA_EDGE_MAX_OIDC_VERIFICATIONS_PER_TENANT` (16, capped at
+  `QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS`) of that tenant's tokens are already being
+  verified, which happens only while its identity provider is slow: that bounds what one
+  slow provider holds of the edge. A disabled tenant's JWTs get 401.
 - **Behind a load balancer or reverse proxy, set `QOD_DATA_EDGE_TRUSTED_PROXIES`.** The
   client is the TCP peer, so without it every client shares the proxy's budget and one
   guessing client blocks them all. List the proxies as CIDRs
@@ -2853,7 +2863,11 @@ Things to know:
   `QOD_FLEET_TRUSTED_PROXIES`); `X-Forwarded-For` is then read from the right, skipping
   trusted hops (a `:port` is ignored, and a hop that is not an address falls back to the
   peer), and is ignored from any other peer, so a client cannot pick its own key. IPv6
-  clients are grouped per /64. Helm: `dataEdge.trustedProxies`.
+  clients are grouped per /64. List only the proxies' own addresses, never a range clients
+  connect from: when every hop is trusted the left-most one is the key, and a client in a
+  trusted range writes that one itself (it could get another client blocked). While the
+  list is empty the manager prints a warning on stderr at boot, and once more when a request
+  carries `X-Forwarded-For` from a peer outside the list. Helm: `dataEdge.trustedProxies`.
 - **Per-user cap (429 `too_many_requests`).** Each user has at most
   `QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER` (4, at most `QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS`)
   requests in flight, whatever the number of their tokens, answered 429 with
@@ -2873,7 +2887,7 @@ Things to know:
 - **Metrics.** `/metrics` carries `qod_data_edge_requests_total{route,format,status}`,
   `qod_data_edge_request_seconds{route,format}` (to the end of a streamed body),
   `qod_data_edge_rejections_total{reason}` (`edge_busy`, `auth_failures`, `user_cap`,
-  `parquet_cap`) and `qod_data_edge_stream_aborts_total{route,format}` (streamed bodies cut,
+  `parquet_cap`, `oidc_busy`) and `qod_data_edge_stream_aborts_total{route,format}` (streamed bodies cut,
   abandoned by their client, or never started). No tenant or principal label.
 - **Expose only `/data/`, through a reverse proxy that keeps volumetric rate limits.** The
   edge shares the manager port with the admin API (`/api`),
@@ -3123,7 +3137,8 @@ The audit reads the answering replica's configuration and the shared control pla
 | `/api/*` returns 401 (the CLI adds "run qod login, or set QOD_TOKEN to a personal access token") | No valid credential on the call: none sent, an expired or revoked session or PAT, or a former static API key | `qod login`, or set `QOD_TOKEN` to a personal access token (`X-API-Key: <token>` on raw REST calls) |
 | REST data edge (`/data/v1`) returns 401 on every call | Not a live PAT of a tenant user: static key, session, superuser-owned or revoked token | Mint a PAT as the tenant user (`qod auth pat create --tool rest ...`) and send `Authorization: Bearer qod_pat_...` |
 | REST data edge returns 403 `forbidden` | Path tenant is not the token's tenant, or the token's `tools` axis lacks `rest` | Fix the URL's tenant, or mint a token with `--tool rest` (or no `--tool` at all) |
-| REST data edge returns 401 to an OIDC token | The URL's tenant has no OIDC provider of its own, the token lacks `exp` or is for another issuer or audience, it names its user by an unverified email, or its user is not provisioned (or is disabled) in the tenant | Configure the tenant's provider (`qod tenant set-auth`), create the user in the tenant, have the IdP send `preferred_username` (or `email_verified: true`), or use a PAT |
+| REST data edge returns 401 to an OIDC token | The URL's tenant has no OIDC provider of its own or is disabled, the token lacks `exp` or is for another issuer or audience, it names its user by an unverified email, or its user is not provisioned (or is disabled) in the tenant | Configure the tenant's provider (`qod tenant set-auth`), create the user in the tenant, have the IdP send `preferred_username` (or `email_verified: true`), or use a PAT |
+| REST data edge returns 503 `auth_unavailable` to an OIDC token | The tenant's identity provider could not be reached (its key set), or it is slow and `QOD_DATA_EDGE_MAX_OIDC_VERIFICATIONS_PER_TENANT` of the tenant's tokens are already being verified | Retry after `Retry-After`; check that the manager reaches the provider's JWKS URL; raise the cap only if the provider is healthy and the tenant's load needs it |
 | REST data edge returns 429 `too_many_auth_failures`, even with a valid token | The client failed authentication more than `QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW` times in the window and is blocked for `QOD_DATA_EDGE_AUTH_BLOCK_SEC` | Wait out `Retry-After` and fix the failing client. If EVERY client is blocked at once, the edge sits behind a proxy it does not trust: set `QOD_DATA_EDGE_TRUSTED_PROXIES` to the proxy's CIDRs |
 | REST data edge returns 429 `too_many_requests` | The user already has `QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER` requests in flight (all their tokens count together, and a 504'd statement or a streamed body keeps its slot until the node is done), or, Parquet only, the user already streams a Parquet body or the edge `QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET` of them | Retry after `Retry-After: 1`, run fewer requests in parallel, or raise the cap |
 | A streamed Arrow / Parquet download from the REST data edge breaks off mid-way | The page reached `QOD_DATA_EDGE_MAX_RESPONSE_BYTES` with rows left, or ran past `QOD_DATA_EDGE_MAX_STREAM_SEC`, or the proxy's read timeout cut it; the edge aborts rather than end a partial page cleanly | Lower `limit` (page with `X-QoD-Limit` and `offset`), read faster, or raise the proxy's read timeout |

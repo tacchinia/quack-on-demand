@@ -62,6 +62,9 @@ data:
   {{- with .Values.dataEdge.maxConcurrentPerUser }}
   QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER: {{ . | quote }}
   {{- end }}
+  {{- with .Values.dataEdge.maxOidcVerificationsPerTenant }}
+  QOD_DATA_EDGE_MAX_OIDC_VERIFICATIONS_PER_TENANT: {{ . | quote }}
+  {{- end }}
   {{- with .Values.dataEdge.maxConcurrentParquet }}
   QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET: {{ . | quote }}
   {{- end }}

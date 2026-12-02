@@ -36,7 +36,14 @@
   in the tenant; a tenant-less superuser row of that name is never matched. Its role and group
   claims widen the user's grants by name, as a FlightSQL bearer's do, and it carries no token
   restriction. A bearer starting `qod_pat_` is always read as a PAT, and an unsigned JWT is never
-  verified. The OpenAPI document gains the `restEdgeOidc` scheme next to `restEdgePat`.
+  verified. A disabled tenant's JWTs get `401`. A JWT its provider cannot judge right now (its key
+  set unreachable or malformed) is a retryable `503 auth_unavailable` with `Retry-After`, never the
+  `401`, and the failed-authentication throttle does not count it; so is a JWT arriving while
+  `QOD_DATA_EDGE_MAX_OIDC_VERIFICATIONS_PER_TENANT` (16, capped at
+  `QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS`; Helm `dataEdge.maxOidcVerificationsPerTenant`) of the
+  tenant's tokens are being verified, so a slow or hanging identity provider holds at most that
+  many of the edge's requests. The OpenAPI document gains the `restEdgeOidc` scheme next to
+  `restEdgePat`.
 
 - **`/rows` streams Arrow IPC and Parquet** (starlake-ai/qod#120, slice 2). `format=arrow`
   (`application/vnd.apache.arrow.stream`) and `format=parquet` (`application/vnd.apache.parquet`,
@@ -63,14 +70,17 @@
   browser preflights (`204`, `GET` with `Authorization` and `Accept`) and adds
   `Access-Control-Allow-Origin`, the exposed headers (`X-QoD-Snapshot`, `X-QoD-Truncated`,
   `X-QoD-Limit`, `Content-Range`, `X-Request-Id`, `Retry-After`) and `Vary: Origin` to every edge
-  answer, errors included. Credentials are never allowed. Only `/data/` answers carry CORS
+  answer, errors included (a preflight's also varies on `Access-Control-Request-Method` and
+  `Access-Control-Request-Headers`). A client blocked by the failed-authentication throttle gets
+  `429` on its preflight too, which a browser reports as a CORS failure. Credentials are never allowed. Only `/data/` answers carry CORS
   headers; the admin API, `/mcp` and the console are untouched. Boot refuses a malformed origin or
   `*` mixed with origins.
 
 - **Prometheus meters for the REST data edge** (starlake-ai/qod#120, slice 2):
   `qod_data_edge_requests_total{route,format,status}`, `qod_data_edge_request_seconds{route,format}`
   (to the end of a streamed body), `qod_data_edge_rejections_total{reason}` (`edge_busy`,
-  `auth_failures`, `user_cap`, `parquet_cap`) and `qod_data_edge_stream_aborts_total{route,format}`,
+  `auth_failures`, `user_cap`, `parquet_cap`, `oidc_busy`) and
+  `qod_data_edge_stream_aborts_total{route,format}`,
   every label from a fixed vocabulary (no tenant, path or principal).
 
 - **A failed-authentication throttle and a per-user cap on the REST data edge** (starlake-ai/qod#120,
@@ -79,15 +89,20 @@
   `QOD_DATA_EDGE_AUTH_WINDOW_SEC` (60 s) is answered `429 too_many_auth_failures` with
   `Retry-After` on every request for `QOD_DATA_EDGE_AUTH_BLOCK_SEC` (300 s), ahead of the CORS
   preflight, the gates and any credential lookup; a success resets nothing, the account lockout is
-  never fed, and at most `QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES` (100000) client keys are kept.
+  never fed, and at most `QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES` (100000) client keys are kept
+  (`QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW` is at most 10000).
   The client key is the TCP peer, or, from a peer in `QOD_DATA_EDGE_TRUSTED_PROXIES` (CIDRs),
-  the right-most untrusted `X-Forwarded-For` hop; IPv6 is keyed per /64. Each user (all their
+  the right-most untrusted `X-Forwarded-For` hop; IPv6 is keyed per /64. List only the proxies'
+  own addresses there: a client inside a trusted range writes the left-most hop, which becomes its
+  key when every hop is trusted. While the edge is on and the list is empty, boot prints a warning
+  on stderr, and the first request carrying `X-Forwarded-For` from a peer outside the list prints
+  one more. Each user (all their
   tokens together) holds at most `QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER` (4, at most
   `QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS`) requests in flight, each until the node work it started
   has ended (a statement past its `504`, a streamed body), `429 too_many_requests` with
   `Retry-After: 1` past it; a full edge stays `503 edge_busy`. Both are per replica. The Helm chart
   gains `dataEdge.corsAllowedOrigins`, `trustedProxies`, `authThrottle.*`, `maxConcurrentPerUser`,
-  `maxConcurrentParquet` and `maxStreamSec`, empty by default (the manager's defaults apply), and
+  `maxOidcVerificationsPerTenant`, `maxConcurrentParquet` and `maxStreamSec`, empty by default (the manager's defaults apply), and
   the README's nginx example passes `X-Forwarded-For`, `OPTIONS` for CORS and a read timeout
   sized for streams.
 

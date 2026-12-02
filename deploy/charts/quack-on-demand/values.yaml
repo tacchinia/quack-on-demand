@@ -378,11 +378,15 @@ dataEdge:
   # CIDRs of the reverse proxies or load balancers in front of the edge, whose
   # X-Forwarded-For keys the failed-authentication throttle. Set it whenever
   # the edge sits behind one: otherwise every client shares the proxy's
-  # address, and one client's bad tokens block them all. (QOD_DATA_EDGE_TRUSTED_PROXIES)
+  # address, and one client's bad tokens block them all. List only the
+  # proxies' own addresses, never a range clients connect from: a client
+  # inside a trusted range writes the left-most X-Forwarded-For hop, which is
+  # then its key. (QOD_DATA_EDGE_TRUSTED_PROXIES)
   trustedProxies: ""
   # A client failing authentication more than failuresPerWindow [20] times
   # within windowSec [60] is answered 429 too_many_auth_failures for blockSec
-  # [300]; maxEntries [100000] client keys are tracked.
+  # [300]; maxEntries [100000] client keys are tracked. failuresPerWindow is
+  # at most 10000.
   # (QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW / _AUTH_WINDOW_SEC / _AUTH_BLOCK_SEC
   # / _AUTH_THROTTLE_MAX_ENTRIES)
   authThrottle:
@@ -394,6 +398,11 @@ dataEdge:
   # tokens; 429 too_many_requests past it. At most the edge's
   # QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS [256]. (QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER)
   maxConcurrentPerUser: ""
+  # Bearer JWTs of one tenant verified at once [16], capped at the edge's
+  # QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS; past it 503 auth_unavailable, so a
+  # slow identity provider holds at most this many of the edge's requests.
+  # (QOD_DATA_EDGE_MAX_OIDC_VERIFICATIONS_PER_TENANT)
+  maxOidcVerificationsPerTenant: ""
   # Parquet bodies written at once across the edge [2], one per user; each
   # runs an in-process DuckDB with 64 MB outside the JVM heap.
   # (QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET)
