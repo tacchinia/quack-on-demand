@@ -23,9 +23,9 @@ class BoundedWaitSpec extends AnyFlatSpec with Matchers:
     * path a cancel would take (it must never be cancelled), `abandons` the helper's `abandon`.
     */
   private final class Res(val id: Int):
-    val commits  = new AtomicInteger(0)
-    val releases = new AtomicInteger(0)
-    val abandons = new AtomicInteger(0)
+    val commits   = new AtomicInteger(0)
+    val releases  = new AtomicInteger(0)
+    val abandons  = new AtomicInteger(0)
     def ends: Int = commits.get() + releases.get() + abandons.get()
 
   private def closeRes(r: Res): Unit   = r.commits.incrementAndGet(): Unit
