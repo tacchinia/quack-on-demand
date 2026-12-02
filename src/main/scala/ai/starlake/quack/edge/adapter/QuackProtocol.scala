@@ -481,6 +481,12 @@ private[adapter] final class ChainedQuackArrowReader(
   private var reading         = false
   private val batchesReleased = AtomicBoolean(false)
 
+  // Set once a read found the end of the result (the last child drained and no FETCH pending). A
+  // reader closed BEFORE that (an admin kill, a revoked token, a forced read) fails every later
+  // read instead of answering false: a consumer reads false as the end of the data, so a result
+  // cut short would otherwise pass for a whole one (a streamed body ending cleanly, truncated).
+  private val exhausted = AtomicBoolean(false)
+
   // One STABLE root for the whole chained stream. Each child reader (the
   // initial PREPARE_RESPONSE plus every FETCH_RESPONSE) imports its own
   // `VectorSchemaRoot` from the C-data ABI; we copy each loaded child batch
@@ -515,17 +521,22 @@ private[adapter] final class ChainedQuackArrowReader(
       if open then reading = true
       open
     }
-    if !entered then return false
+    if !entered then
+      if exhausted.get() then return false
+      throw new IllegalStateException("result closed before its end")
     val loaded =
-      try readNext()
+      try
+        val more = readNext()
+        if !more then exhausted.set(true)
+        more
       finally
         val closedMeanwhile = readLock.synchronized {
           reading = false
           closed.get()
         }
         if closedMeanwhile then releaseBatches()
-    // A batch loaded into a root released since is no batch.
-    if closed.get() then throw new IllegalStateException("result closed while reading")
+    // A batch loaded into a root released since is no batch; the end found is still the end.
+    if loaded && closed.get() then throw new IllegalStateException("result closed while reading")
     loaded
 
   private def readNext(): Boolean =
