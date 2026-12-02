@@ -4507,7 +4507,7 @@ paths:
         tools axis must allow `rest`) or `Bearer <JWT>` of the tenant''s own OIDC
         provider (it must carry `exp` and name a user provisioned and enabled in the
         tenant). Parameters: `pool` (default: a read-capable pool of the database),
-        `format` (`json` or `csv`; else `Accept`, else JSON).'
+        `format` (`json` or `csv`, and `arrow` on /rows; else `Accept`, else JSON).'
       operationId: getDataV1TenantTenantDatabaseTenantdbSchemas
       parameters:
       - name: tenant
@@ -4522,13 +4522,18 @@ paths:
           type: string
       responses:
         '200':
-          description: application/json (an array of objects) or text/csv, per `format`
+          description: application/json (an array of objects) or text/csv, and on
+            /rows also application/vnd.apache.arrow.stream (streamed), per `format`
             then `Accept`; the Content-Type header says which
           content:
-            application/octet-stream:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+            text/csv:
               schema:
                 type: string
-                format: binary
         '400':
           description: Invalid value
           content:
@@ -4556,7 +4561,7 @@ paths:
         tools axis must allow `rest`) or `Bearer <JWT>` of the tenant''s own OIDC
         provider (it must carry `exp` and name a user provisioned and enabled in the
         tenant). Parameters: `pool` (default: a read-capable pool of the database),
-        `format` (`json` or `csv`; else `Accept`, else JSON).'
+        `format` (`json` or `csv`, and `arrow` on /rows; else `Accept`, else JSON).'
       operationId: getDataV1TenantTenantDatabaseTenantdbSchemasSchemaTables
       parameters:
       - name: tenant
@@ -4576,13 +4581,18 @@ paths:
           type: string
       responses:
         '200':
-          description: application/json (an array of objects) or text/csv, per `format`
+          description: application/json (an array of objects) or text/csv, and on
+            /rows also application/vnd.apache.arrow.stream (streamed), per `format`
             then `Accept`; the Content-Type header says which
           content:
-            application/octet-stream:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+            text/csv:
               schema:
                 type: string
-                format: binary
         '400':
           description: Invalid value
           content:
@@ -4609,10 +4619,11 @@ paths:
         Bearer <PAT>` (the token''s tools axis must allow `rest`) or `Bearer <JWT>`
         of the tenant''s own OIDC provider (it must carry `exp` and name a user provisioned
         and enabled in the tenant). Parameters: `pool` (default: a read-capable pool
-        of the database), `format` (`json` or `csv`; else `Accept`, else JSON). DuckLake
-        tables only: at most one of `asOf` (snapshot id), `asOfTag`, `asOfTs` (ISO-8601);
-        the pinned snapshot comes back in `X-QoD-Snapshot`. A view is read at the
-        current state, with no `X-QoD-Snapshot`, and `asOf*` on it is a 400 `invalid_selector`.'
+        of the database), `format` (`json` or `csv`, and `arrow` on /rows; else `Accept`,
+        else JSON). DuckLake tables only: at most one of `asOf` (snapshot id), `asOfTag`,
+        `asOfTs` (ISO-8601); the pinned snapshot comes back in `X-QoD-Snapshot`. A
+        view is read at the current state, with no `X-QoD-Snapshot`, and `asOf*` on
+        it is a 400 `invalid_selector`.'
       operationId: getDataV1TenantTenantDatabaseTenantdbSchemasSchemaTablesTable
       parameters:
       - name: tenant
@@ -4637,13 +4648,16 @@ paths:
           type: string
       responses:
         '200':
-          description: application/json (an array of objects) or text/csv, per `format`
+          description: application/json (an array of objects) or text/csv, and on
+            /rows also application/vnd.apache.arrow.stream (streamed), per `format`
             then `Accept`; the Content-Type header says which
           content:
-            application/octet-stream:
+            application/json:
+              schema:
+                type: object
+            text/csv:
               schema:
                 type: string
-                format: binary
         '400':
           description: Invalid value
           content:
@@ -4670,16 +4684,24 @@ paths:
         offset, asOf, asOfTag, asOfTs, pool, format, branch), in any case, with a
         filter-shaped value is a 400 `reserved_column`. Headers: `Content-Range`,
         `X-QoD-Truncated` when a server or token row cap or the response byte cap
-        cut the page. Served by the REST data edge under /data/v1 on the manager port
-        when quack-data-edge is enabled (QOD_DATA_EDGE_ENABLED); expose it through
-        a reverse proxy with one `/data/` prefix rule. Auth: `Authorization: Bearer
-        <PAT>` (the token''s tools axis must allow `rest`) or `Bearer <JWT>` of the
-        tenant''s own OIDC provider (it must carry `exp` and name a user provisioned
+        cut the page. With `format=arrow` the rows are streamed: `X-QoD-Limit`, the
+        effective row limit min(limit, or QOD_DATA_EDGE_DEFAULT_LIMIT when absent;
+        QOD_DATA_EDGE_MAX_ROWS; token maxRows), comes up front, and a page holding
+        that many rows may continue; `Content-Range` and `X-QoD-Truncated` follow
+        as HTTP trailers, which many clients and proxies drop. A stream that reaches
+        the response byte cap with rows left is aborted (no terminating chunk), never
+        ended cleanly: lower `limit` to page under it. A stream still running after
+        QOD_DATA_EDGE_MAX_STREAM_SEC is aborted the same way. Served by the REST data
+        edge under /data/v1 on the manager port when quack-data-edge is enabled (QOD_DATA_EDGE_ENABLED);
+        expose it through a reverse proxy with one `/data/` prefix rule. Auth: `Authorization:
+        Bearer <PAT>` (the token''s tools axis must allow `rest`) or `Bearer <JWT>`
+        of the tenant''s own OIDC provider (it must carry `exp` and name a user provisioned
         and enabled in the tenant). Parameters: `pool` (default: a read-capable pool
-        of the database), `format` (`json` or `csv`; else `Accept`, else JSON). DuckLake
-        tables only: at most one of `asOf` (snapshot id), `asOfTag`, `asOfTs` (ISO-8601);
-        the pinned snapshot comes back in `X-QoD-Snapshot`. A view is read at the
-        current state, with no `X-QoD-Snapshot`, and `asOf*` on it is a 400 `invalid_selector`.'
+        of the database), `format` (`json` or `csv`, and `arrow` on /rows; else `Accept`,
+        else JSON). DuckLake tables only: at most one of `asOf` (snapshot id), `asOfTag`,
+        `asOfTs` (ISO-8601); the pinned snapshot comes back in `X-QoD-Snapshot`. A
+        view is read at the current state, with no `X-QoD-Snapshot`, and `asOf*` on
+        it is a 400 `invalid_selector`.'
       operationId: getDataV1TenantTenantDatabaseTenantdbSchemasSchemaTablesTableRows
       parameters:
       - name: tenant
@@ -4704,10 +4726,19 @@ paths:
           type: string
       responses:
         '200':
-          description: application/json (an array of objects) or text/csv, per `format`
+          description: application/json (an array of objects) or text/csv, and on
+            /rows also application/vnd.apache.arrow.stream (streamed), per `format`
             then `Accept`; the Content-Type header says which
           content:
-            application/octet-stream:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+            text/csv:
+              schema:
+                type: string
+            application/vnd.apache.arrow.stream:
               schema:
                 type: string
                 format: binary

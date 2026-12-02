@@ -17,7 +17,7 @@ import ai.starlake.quack.ondemand.auth.PatPrincipal
 import ai.starlake.quack.ondemand.catalog.DuckLakeCatalogReader
 import ai.starlake.quack.ondemand.rbac.HandshakeDenial
 import cats.data.EitherT
-import cats.effect.{IO, Outcome}
+import cats.effect.{Fiber, IO, Outcome, Poll, Resource}
 import com.typesafe.scalalogging.LazyLogging
 import io.circe.Json
 import org.apache.arrow.vector.ipc.ArrowReader
@@ -35,6 +35,68 @@ object RestEdgeHandlers:
 
   /** The longest schema or object name a path segment may carry. */
   private val MaxObjectName = 1024
+
+  /** The least a body Ember has not started yet is kept for before it is released, whatever the
+    * token's statement timeout: writing the head can take a moment.
+    */
+  private val UnstartedFloor: FiniteDuration = 30.seconds
+
+  /** A streamed format's encoder over one result: its bytes from the first one on, what it counted,
+    * how to force it to stop, and the release of what it holds (never the result itself, which its
+    * owner closes after).
+    */
+  private trait RowEncoder:
+    def bytes: fs2.Stream[IO, Byte]
+    def rows: Long
+    def more: Boolean
+    def cut: Boolean
+
+    /** Makes whatever the encoder is blocked on return (a deadline, a cancel), without waiting. */
+    def abort: IO[Unit]
+
+    /** Releases what the encoder holds, once its reads have returned. */
+    def close: IO[Unit]
+
+  private object RowEncoder:
+    /** Opens the encoder of `qr` in `format`, its first bytes in hand. Every wait on the node goes
+      * through `poll` as a forcible read ([[ForcedReads]]), whose abort closes `qr` (its usual
+      * close, the one an admin kill uses): a cancel, or a `poll` that bounds the wait, ends the
+      * open promptly, with the encoder released.
+      */
+    def open(
+        format: RestFormat,
+        qr: QueryResult,
+        limit: Int,
+        maxBytes: Long,
+        poll: Poll[IO]
+    ): IO[RowEncoder] =
+      val kill = IO.blocking(qr.close())
+      format match
+        case RestFormat.Arrow =>
+          IO(new RestArrowWriter(qr.rows, limit, maxBytes)).flatMap { w =>
+            val reads    = new ForcedReads(kill)
+            val released = reads.settled *> IO.blocking(w.close())
+            reads(poll)(w.start())
+              .guaranteeCase {
+                case Outcome.Succeeded(_) => IO.unit
+                case _                    => released
+              }
+              .map { first =>
+                new RowEncoder:
+                  def bytes = fs2.Stream.chunk(fs2.Chunk.array(first)) ++
+                    fs2.Stream
+                      .repeatEval(IO.uncancelable(p => reads(p)(w.next())))
+                      .unNoneTerminate
+                      .flatMap(b => fs2.Stream.chunk(fs2.Chunk.array(b)))
+                  def rows  = w.rows
+                  def more  = w.more
+                  def cut   = w.cut
+                  def abort = reads.abort
+                  def close = released
+              }
+          }
+        case other =>
+          IO.raiseError(new IllegalArgumentException(s"$other is not a streamed format"))
 
   /** A policy holder's `asOf*` read of a table whose name history is not stable (#236). */
   val UnstableHistoryMessage: String =
@@ -134,6 +196,9 @@ final class RestEdgeHandlers(
   import RestEdgeHandlers.*
   import RestResponses.*
 
+  /** What `/rows` negotiates. */
+  private val rowFormats: Set[RestFormat] = RestFormat.Rows
+
   private type Step[A] = EitherT[IO, RestError, A]
 
   private def lift[A](e: Either[RestError, A]): Step[A] = EitherT.fromEither[IO](e)
@@ -232,6 +297,9 @@ final class RestEdgeHandlers(
               )
               .noSpaces
           case RestFormat.Csv => csv(List("name", "type"), cols)
+          // The table detail negotiates JSON or CSV only (RestFormat.Documents).
+          case RestFormat.Arrow =>
+            throw new IllegalStateException("a streamed format is not a document format")
         RestOk(
           baseHeaders(fmt, pinned(t, q, loc)) ++
             snap.map(id => Header("X-QoD-Snapshot", id.toString)),
@@ -240,6 +308,10 @@ final class RestEdgeHandlers(
     }
 
   def rows(tenant: String, tenantDb: String, schema: String, name: String, req: RestRequest): Out =
+    // The release of a streamed body that never left this handler: a cancel landing after the
+    // encoder opened (at the exit of any `poll` on the way out) drops the answer, and with it the
+    // only other owner of the body, so it is released here at once instead of by the watchdog.
+    val orphaned = new AtomicReference[IO[Unit]](IO.unit)
     respond(Route.Rows, req) {
       for
         p   <- authenticate(tenant, req)
@@ -247,7 +319,7 @@ final class RestEdgeHandlers(
         sch <- lift(schemaSegment(schema))
         tbl <- lift(objectSegment(name))
         q   <- lift(parseQuery(Route.Rows, req.rawQuery))
-        f   <- lift(RestFormat.negotiate(q.format, req.accept))
+        f   <- lift(RestFormat.negotiate(q.format, req.accept, rowFormats))
         t   <- resolveTarget(p, tenant, tenantDb, q.pool)
         loc <- locate(tenant, t, sch, tbl, q, req)
         rq  <- lift(RestResolver.resolve(q, loc.columns))
@@ -256,39 +328,56 @@ final class RestEdgeHandlers(
         // Same node as the probe: a soft pin, a vanished node falls back as usual.
         pinnedCaller = t.caller.copy(preferredNode = Some(loc.node))
         sql          = RestSql.render(loc.at, rq, limit)
+        // A streamed page reserves the same worst case as a buffered one: its body holds at most
+        // twice the response byte cap (CappedArrowReader), for as long as it is being written.
         room <- io(pageBudget.reserve(req.requestId, timeoutFor(t.caller)))
         _    <- if room then lift(Right(())) else fail(RestError.Busy)
         page <- holdingPage(req.requestId) {
           for
             before <- io(latestSnapshot(tenant, t.td, req.requestId))
             // One bound for the statement, its rows' delivery included: the wait for the result
-            // and the encoding of the page share it.
+            // and the encoding of the page share it. A streamed body has its own, maxStreamSec.
             deadline <- io(IO(Deadline.now + timeoutFor(t.caller)))
-            enc      <- execute(
+            out      <- execute(
               t.copy(caller = pinnedCaller),
               sql,
               dataFailure(req.requestId, filtered = rq.filters.nonEmpty),
               req
-            )(encoding(req.requestId, f, limit, deadline))
-            _     <- io(pageBudget.settle(req.requestId, enc.bytes.capacity.toLong))
+            ) { qr =>
+              if f.streamed then
+                streamRows(f, qr, limit, req, timeoutFor(t.caller), orphaned).map(_.map(Right(_)))
+              else encoding(req.requestId, f, limit, deadline)(qr).map(_.map(Left(_)))
+            }
+            held = out.fold(_.bytes.capacity.toLong, _ => 2L * cfg.maxResponseBytes)
+            _     <- io(pageBudget.settle(req.requestId, held))
             after <- io(latestSnapshot(tenant, t.td, req.requestId))
-          yield (enc, shownSnapshot(loc, before, after))
+          yield (out, shownSnapshot(loc, before, after))
         }
-        (enc, sn) = page
+        (out, sn) = page
       yield
-        val range =
-          if enc.rows == 0 then "*/*" else s"${q.offset}-${q.offset.toLong + enc.rows - 1}/*"
         // Truncated when the byte cap, or a server or token row cap (not the client's own limit),
         // cut the page.
-        val truncated = enc.cut || (enc.more && q.limit.forall(_ > limit))
-        RestOk(
-          baseHeaders(f, pinned(t, q, loc)) ++
-            sn.map(id => Header("X-QoD-Snapshot", id.toString)) ++
-            List(Header("Content-Range", range)) ++
-            Option.when(truncated)(Header("X-QoD-Truncated", "true")),
-          enc.bytes
-        )
-    }
+        def paging(rows: Long, more: Boolean, cut: Boolean): List[Header] =
+          val range = if rows == 0 then "*/*" else s"${q.offset}-${q.offset.toLong + rows - 1}/*"
+          val truncated = cut || (more && q.limit.forall(_ > limit))
+          Header("Content-Range", range) ::
+            Option.when(truncated)(Header("X-QoD-Truncated", "true")).toList
+        val head = baseHeaders(f, pinned(t, q, loc)) ++
+          sn.map(id => Header("X-QoD-Snapshot", id.toString))
+        out match
+          case Left(enc) => RestOk(head ++ paging(enc.rows.toLong, enc.more, enc.cut), enc.bytes)
+          case Right((bytes, w, unstarted)) =>
+            // The row count is only known once the last batch is out, so the paging headers are
+            // trailers, announced here. Many clients and proxies drop trailers: the effective row
+            // limit goes up front instead, and a page holding that many rows may continue.
+            RestOk(
+              head ++ List(
+                Header("X-QoD-Limit", limit.toString),
+                Header("Trailer", "Content-Range, X-QoD-Truncated")
+              ),
+              RestBody.Streamed(bytes, IO(paging(w.rows, w.more, w.cut)), unstarted)
+            )
+    }.onCancel(IO.defer(orphaned.get))
 
   // ---- step 2: authentication ----------------------------------------------------------------
 
@@ -672,6 +761,154 @@ final class RestEdgeHandlers(
   private def timeoutFor(caller: ExecCaller): FiniteDuration =
     val base = stmtTimeout.getOrElse(cfg.stmtTimeoutSec.seconds)
     caller.restriction.stmtTimeoutMs.filter(_ > 0).map(_.toLong.millis).fold(base)(_ min base)
+
+  /** The data statement's result as a streamed body in `format` (Arrow IPC through
+    * [[RestArrowWriter]]), and the encoder, which counts what it sent for the trailers. The `use`
+    * of [[execute]]: it owns `qr` from the first instruction on.
+    *
+    * The deadline, `maxStreamSec`, runs from here. The first batch is pulled HERE, before the
+    * answer is committed (and while the edge's in-flight permit is held), so a node that fails
+    * early still gets an ordinary error response, and a first batch still missing at the deadline
+    * the ordinary 504. That wait is forcible ([[ForcedReads]]): a request cancelled during it, or
+    * the deadline, ends it at once, closing `qr` (its usual close) so the blocked read returns, and
+    * the encoder and the result are released. From then on the stream owns them: its finalizer
+    * closes the encoder and then the result, once.
+    *
+    * The stream fails, and Ember then aborts the connection instead of ending the chunked body
+    * cleanly, when a batch after the first byte fails, when the response byte cap is reached with
+    * rows left (a client must lower `limit` to page under it), and at the deadline (a slow or
+    * stalled reader, or a stalled node: the read in progress is forced to return as above).
+    *
+    * A body that never starts would otherwise hold the result forever. Its release is put in
+    * `orphaned` before it is handed out, for the caller to run when the request is cancelled before
+    * the answer leaves the handler; and a watchdog releases it after `wait` (at least
+    * [[UnstartedFloor]], at most until the deadline) when Ember never starts it (the client went
+    * away before the head was written). The watchdog is cancelled as soon as the body starts or is
+    * released; no two of them can both own it. The page budget's own backstop gives the page's
+    * share back for such a body ([[RestPageBudget.settle]]).
+    */
+  private def streamRows(
+      format: RestFormat,
+      qr: QueryResult,
+      limit: Int,
+      req: RestRequest,
+      wait: FiniteDuration,
+      orphaned: AtomicReference[IO[Unit]]
+  ): IO[Either[RestError, (fs2.Stream[IO, Byte], RowEncoder, RestUnstarted)]] =
+    val rid    = req.requestId
+    val closed = IO.blocking(qr.close()).attempt.void
+    IO.uncancelable { poll =>
+      IO.monotonic.flatMap { handed =>
+        val deadline = handed + cfg.maxStreamSec.seconds
+        RowEncoder
+          .open(format, qr, limit, cfg.maxResponseBytes, ForcedReads.within(poll, deadline))
+          .onCancel(closed)
+          .attempt
+          .flatMap {
+            case Left(t) =>
+              closed.as(Left(openFailure(rid, t)))
+            case Right(enc) =>
+              val body = streamOf(enc, qr, rid, deadline)
+              IO(orphaned.set(body.orphan)) *>
+                IO.monotonic
+                  .flatMap { now =>
+                    val left = (deadline - now).max(Duration.Zero)
+                    (IO.sleep(wait.max(UnstartedFloor).min(left)) *> body.unstarted).start
+                  }
+                  .flatMap(body.arm)
+                  .as(Right((body.bytes, enc, body.watch)))
+          }
+      }
+    }
+
+  /** The answer to an encoder that failed to open. */
+  private def openFailure(rid: String, t: Throwable): RestError = t match
+    // The page outgrew the byte cap before its first byte: an ordinary answer still fits.
+    case _: CappedArrowReader.ByteCapReached =>
+      RestError.invalidParameter("limit", "the page exceeds the response byte cap")
+    case _: java.util.concurrent.TimeoutException =>
+      logger.warn(s"rest [$rid] no first batch within maxStreamSec")
+      RestError.StatementTimeout
+    case _ =>
+      logger.warn(s"rest [$rid] reading the first batch failed: ${t.getClass.getName}")
+      RestError.UpstreamError
+
+  /** A streamed body over an opened encoder (see [[streamOf]]). `unstarted` releases it unless it
+    * has started, and is what the watchdog runs; `orphan` is the same release run by the request's
+    * own cancellation, which also cancels the watchdog; `arm` records the watchdog, which the
+    * body's start cancels.
+    */
+  private final case class StreamedBody(
+      bytes: fs2.Stream[IO, Byte],
+      watch: RestUnstarted,
+      unstarted: IO[Unit],
+      orphan: IO[Unit],
+      arm: Fiber[IO, Throwable, Unit] => IO[Unit]
+  )
+
+  /** The body over an opened encoder, its [[RestUnstarted]] hook, and the release of a body never
+    * started (see [[streamRows]]). Exactly one of the stream and that release owns `enc` and `qr`.
+    */
+  private def streamOf(
+      enc: RowEncoder,
+      qr: QueryResult,
+      rid: String,
+      deadline: FiniteDuration
+  ): StreamedBody =
+    // 0: handed out, 1: streaming, 2: released.
+    val state   = new java.util.concurrent.atomic.AtomicInteger(0)
+    val release = enc.close
+      .guarantee(IO.blocking(qr.close()))
+      .handleError { t =>
+        logger.warn(s"rest [$rid] closing a streamed result failed: ${t.getClass.getName}")
+        logger.debug(s"rest [$rid] closing a streamed result failed: ${t.getMessage}")
+      }
+    // Released other than by a whole body: whatever may still block is forced first.
+    val forced = enc.abort.attempt *> release
+    val watch  = new RestUnstarted
+    // Uncancelable: cancelling the watchdog that runs it must not cut a release short.
+    val unstarted = IO(state.compareAndSet(0, 2)).ifM(forced *> watch.fire, IO.unit).uncancelable
+    // The watchdog sleeps until the deadline at worst, holding all of the above: cancelled, not
+    // waited for (it may be the fiber cancelling), once the body no longer needs it.
+    val watchdog = new AtomicReference[Option[Fiber[IO, Throwable, Unit]]](None)
+    val disarm   = IO.defer(watchdog.getAndSet(None).fold(IO.unit)(_.cancel.start.void))
+    val expired  = IO.monotonic
+      .flatMap(now => IO.sleep((deadline - now).max(Duration.Zero)))
+      .as(Left(new java.util.concurrent.TimeoutException("maxStreamSec")))
+    // The transition to streaming is the acquire of a bracket, so its release is registered with
+    // it: no cancellation can fall between the two.
+    val bytes = fs2.Stream
+      .bracketCase(
+        IO(state.compareAndSet(0, 1)).flatTap(owned => if owned then disarm else IO.unit)
+      ) {
+        case (true, Resource.ExitCase.Succeeded) => IO(state.set(2)) *> release
+        case (true, _)                           => IO(state.set(2)) *> forced
+        case (false, _)                          => IO.unit
+      }
+      .flatMap { owned =>
+        if owned then enc.bytes.interruptWhen(expired)
+        else fs2.Stream.raiseError[IO](new IllegalStateException("result already released"))
+      }
+      .handleErrorWith(t =>
+        fs2.Stream.exec(IO(streamFailed(rid, t, enc.cut))) ++ fs2.Stream.raiseError[IO](t)
+      )
+    StreamedBody(
+      bytes,
+      watch,
+      unstarted,
+      unstarted *> disarm,
+      // A body already started or released before the watchdog was recorded cancels it here.
+      f => IO(watchdog.set(Some(f))) *> IO(state.get != 0).ifM(disarm, IO.unit)
+    )
+
+  /** Logs why a streamed body failed after its first byte: the byte cap is the client's paging
+    * signal (INFO), anything else an abort (WARN). Only the class, never the text.
+    */
+  private def streamFailed(rid: String, t: Throwable, cut: Boolean): Unit =
+    if cut then logger.info(s"rest [$rid] stream aborted at the response byte cap")
+    else if t.isInstanceOf[java.util.concurrent.TimeoutException] then
+      logger.warn(s"rest [$rid] stream aborted past maxStreamSec")
+    else logger.warn(s"rest [$rid] stream aborted after the first byte: ${t.getClass.getName}")
 
   /** Reads a result under ONE finalizer that closes it (which also deregisters the statement from
     * the kill registry), on success, error and cancellation alike; the close is idempotent

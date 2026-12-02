@@ -23,6 +23,7 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
     defaults.maxResponseBytes shouldBe 16L * 1024 * 1024
     defaults.stmtTimeoutSec shouldBe 90
     defaults.maxConcurrentRequests shouldBe 256
+    defaults.maxStreamSec shouldBe 600
   }
 
   it should "read camelCase overrides through the Main ProductHint" in {
@@ -58,7 +59,8 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
       on.copy(maxResponseBytes = RestEdgeConfig.MaxResponseBytes + 1) ->
         "QOD_DATA_EDGE_MAX_RESPONSE_BYTES",
       on.copy(stmtTimeoutSec = 0)        -> "QOD_DATA_EDGE_STMT_TIMEOUT_SEC",
-      on.copy(maxConcurrentRequests = 0) -> "QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS"
+      on.copy(maxConcurrentRequests = 0) -> "QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS",
+      on.copy(maxStreamSec = 0)          -> "QOD_DATA_EDGE_MAX_STREAM_SEC"
     )
     cases.foreach { case (cfg, env) =>
       withClue(env) {
@@ -82,6 +84,23 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
     RestEdgeConfig.validate(on.copy(stmtTimeoutSec = 61), 60L) shouldBe Right(())
     // A lowered hold admits a lowered wait.
     RestEdgeConfig.validate(on.copy(stmtTimeoutSec = 30), 20L) shouldBe Right(())
+  }
+
+  it should "refuse a stream deadline shorter than the statement wait" in {
+    val on  = defaults.copy(enabled = true)
+    val msg = RestEdgeConfig.validate(on.copy(maxStreamSec = 89), hold).left.toOption.getOrElse("")
+    msg should include("QOD_DATA_EDGE_MAX_STREAM_SEC (89)")
+    msg should include("QOD_DATA_EDGE_STMT_TIMEOUT_SEC (90)")
+    RestEdgeConfig.validate(on.copy(maxStreamSec = 90), hold) shouldBe Right(())
+  }
+
+  it should "read maxStreamSec as a camelCase override" in {
+    ConfigSource
+      .string("quack-data-edge { maxStreamSec = 120 }")
+      .withFallback(ConfigSource.default)
+      .at("quack-data-edge")
+      .loadOrThrow[RestEdgeConfig]
+      .maxStreamSec shouldBe 120
   }
 
   private val meta = Map("pgHost" -> "localhost", "pgPort" -> "5432", "dbName" -> "qod")

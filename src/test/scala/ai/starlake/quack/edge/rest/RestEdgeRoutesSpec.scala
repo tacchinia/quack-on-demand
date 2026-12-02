@@ -43,12 +43,26 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
   )
 
   private def ok(body: String) =
-    RestEdgeRoutes.toTapir(
+    RestEdgeRoutes.toTapir(RestRequest(Nil, None, "", ""))(
       Right(RestOk(List(Header("Content-Type", "application/json")), BodyBytes.of(body)))
     )
 
+  /** A streamed answer of `pieces`, its trailers left in the request's slot. */
+  private def streamedOk(req: RestRequest, pieces: List[String], trailer: (String, String)) =
+    RestEdgeRoutes.toTapir(req)(
+      Right(
+        RestOk(
+          List(Header("Content-Type", "application/vnd.apache.arrow.stream")),
+          RestBody.Streamed(
+            fs2.Stream.emits(pieces).covary[IO].through(fs2.text.utf8.encode),
+            IO.pure(List(Header(trailer._1, trailer._2)))
+          )
+        )
+      )
+    )
+
   /** `/rows` echoes what the handler received; `/schemas` answers a handler-made 404. */
-  private val canned: List[ServerEndpoint[Any, IO]] = List(
+  private val canned: List[ServerEndpoint[RestEdgeEndpoints.Caps, IO]] = List(
     RestEdgeEndpoints.readRows.serverLogic { case (tenant, _, _, _, req) =>
       IO.pure(ok(echo(tenant, req).noSpaces))
     },
@@ -362,5 +376,61 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
       .toList
       .unsafeRunSync()
     stalled.forall(identity) shouldBe true
+    budget.holds(rid) shouldBe false
+  }
+
+  // ---- a streamed body --------------------------------------------------------------------------
+
+  "a streamed body" should "go out with no Content-Length, its trailers attached to the response" in {
+    val streaming = new RestEdgeRoutes(
+      cfg(),
+      List(RestEdgeEndpoints.readRows.serverLogic { case (_, _, _, _, req) =>
+        IO.pure(streamedOk(req, List("piece-1;", "piece-2;"), "X-QoD-Truncated" -> "true"))
+      })
+    )
+    val (resp, body) = run(request(RowsPath), streaming)
+    resp.status.code shouldBe 200
+    body shouldBe "piece-1;piece-2;"
+    header(resp, "Content-Length") shouldBe None
+    header(resp, "Content-Type") shouldBe Some("application/vnd.apache.arrow.stream")
+    assertEdgeHeaders(resp)
+    val trailers = resp.trailerHeaders.unsafeRunSync()
+    trailers.get(CIString("X-QoD-Truncated")).map(_.head.value) shouldBe Some("true")
+  }
+
+  "a buffered body" should "keep its Content-Length and carry no trailers" in {
+    val (resp, body) = get(RowsPath)
+    header(resp, "Content-Length") shouldBe Some(body.getBytes(UTF_8).length.toString)
+    resp.trailerHeaders.unsafeRunSync().headers shouldBe empty
+  }
+
+  "a streamed body's page budget" should "be given back when the stream fails after its first byte" in {
+    val budget    = RestPageBudget.forHeap(1024L, 64L * 1024 * 1024, 1.hour)
+    val streaming = new RestEdgeRoutes(
+      cfg(),
+      List(RestEdgeEndpoints.readRows.serverLogic { case (_, _, _, _, req) =>
+        budget.reserve(req.requestId, 1.second) *>
+          budget.settle(req.requestId, 2048L) *>
+          IO.pure(
+            RestEdgeRoutes.toTapir(req)(
+              Right(
+                RestOk(
+                  List(Header("Content-Type", "application/vnd.apache.arrow.stream")),
+                  RestBody.Streamed(
+                    fs2.Stream.emit[IO, Byte](1) ++
+                      fs2.Stream.raiseError[IO](new RuntimeException("node went away")),
+                    IO.pure(Nil)
+                  )
+                )
+              )
+            )
+          )
+      }),
+      pageBudget = budget
+    )
+    val resp = streaming.routes.orNotFound.run(request(RowsPath)).unsafeRunSync()
+    val rid  = header(resp, "X-Request-Id").getOrElse("")
+    budget.holds(rid) shouldBe true
+    resp.body.compile.drain.attempt.unsafeRunSync().isLeft shouldBe true
     budget.holds(rid) shouldBe false
   }

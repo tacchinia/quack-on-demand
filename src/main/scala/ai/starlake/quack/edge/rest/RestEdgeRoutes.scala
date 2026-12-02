@@ -12,7 +12,7 @@ import com.typesafe.scalalogging.LazyLogging
 import io.circe.syntax.*
 import org.http4s.{Header, HttpRoutes, MediaType, Method, Request, Response, Status}
 import org.http4s.headers.{`Content-Type`, Connection}
-import org.typelevel.ci.CIStringSyntax
+import org.typelevel.ci.{CIString, CIStringSyntax}
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.http4s.Http4sServerInterpreter
 
@@ -39,15 +39,21 @@ import java.util.UUID
   *     replaced, never echoed) and on every response;
   *   - the security headers and the caching defaults (`Cache-Control: private, no-cache` and `Vary:
   *     Authorization` unless the handler set its own);
-  *   - a page's share of [[RestPageBudget]], given back once its body has been written;
-  *   - the body written in slices of at most [[RestEdgeRoutes.WriteChunkBytes]].
+  *   - a page's share of [[RestPageBudget]], given back once its body has been written (a streamed
+  *     body's, once it has ended or been aborted);
+  *   - the body written in slices of at most [[RestEdgeRoutes.WriteChunkBytes]]: a buffered page
+  *     with its `Content-Length`, a streamed one (Arrow IPC) chunked, with no `Content-Length`;
+  *   - the trailer fields of a streamed answer, which Tapir cannot express: the route leaves them
+  *     in the request's [[RestTrailers]] slot and they are attached here, written by Ember after
+  *     the last chunk. A streamed body that fails after its first byte makes Ember drop the
+  *     connection without the terminating chunk, so a client never reads a cut stream as whole.
   *
   * Credentials are the handlers' ([[RestAuth]]): a PAT in `Authorization` only. The manager's
   * session cookie, static API key and Basic auth are never read here.
   */
 final class RestEdgeRoutes(
     cfg: RestEdgeConfig,
-    endpoints: List[ServerEndpoint[Any, IO]],
+    endpoints: List[ServerEndpoint[RestEdgeEndpoints.Caps, IO]],
     newRequestId: () => String = () => UUID.randomUUID().toString,
     /** The handlers' page budget: a request's share is given back once its response is written. */
     pageBudget: RestPageBudget = RestPageBudget.Unbounded
@@ -116,24 +122,39 @@ final class RestEdgeRoutes(
     * error is a decorated 500.
     */
   private def serve(req0: Request[IO]): IO[Response[IO]] =
-    val rid    = newRequestId()
-    val accept = req0.headers.get(ci"Accept").map(_.toList.map(_.value).mkString(","))
+    val rid      = newRequestId()
+    val trailers = new RestTrailers
+    val accept   = req0.headers.get(ci"Accept").map(_.toList.map(_.value).mkString(","))
     // `putHeaders` replaces: a client's own X-Request-Id never reaches the handlers.
-    val base = req0.removeHeader(ci"Accept").putHeaders(Header.Raw(ci"X-Request-Id", rid))
-    val req  = accept.fold(base)(a => base.withAttribute(RestEdgeEndpoints.AcceptAttribute, a))
+    val base = req0
+      .removeHeader(ci"Accept")
+      .putHeaders(Header.Raw(ci"X-Request-Id", rid))
+      .withAttribute(RestEdgeEndpoints.TrailersAttribute, trailers)
+    val req = accept.fold(base)(a => base.withAttribute(RestEdgeEndpoints.AcceptAttribute, a))
     gate(req) match
       case Some(refused) => IO.pure(decorate(refused, rid))
       case None          =>
         // The permit covers computing the response, never writing it: a body a broken connection
-        // never pulls would otherwise hold its permit for good.
+        // never pulls would otherwise hold its permit for good. A streamed body's first bytes are
+        // pulled by the handler, so they are inside it.
         IO.uncancelable { poll =>
           inFlight.tryAcquire.flatMap {
             case false => IO.pure(decorate(busy, rid))
-            case true  => poll(respond(req, rid)).guarantee(inFlight.release)
+            case true  => poll(respond(req, rid, trailers)).guarantee(inFlight.release)
           }
         }
 
-  private def respond(req: Request[IO], rid: String): IO[Response[IO]] =
+  /** The trailer fields a streamed answer left in its slot, if any, evaluated by Ember after the
+    * last chunk.
+    */
+  private def withTrailers(resp: Response[IO], slot: RestTrailers): Response[IO] =
+    slot.get.fold(resp)(fields =>
+      resp.withTrailerHeaders(
+        fields.map(hs => org.http4s.Headers(hs.map(h => Header.Raw(CIString(h.name), h.value))))
+      )
+    )
+
+  private def respond(req: Request[IO], rid: String, trailers: RestTrailers): IO[Response[IO]] =
     (tapirRoutes <+> notFound).orNotFound
       .run(req)
       .handleError { t =>
@@ -143,11 +164,15 @@ final class RestEdgeRoutes(
       .map { resp =>
         // At most one TLS record per chunk (slices of the body, no copy): see WriteChunkBytes. A
         // page's share of the budget is given back once its body has been written, or its write
-        // failed. Once the writing begins the finalizer is registered, so the budget's backstop
-        // for a body never pulled is stopped: a slow client keeps its page counted to the end.
+        // failed (a streamed body aborted). Once the writing begins the finalizer is registered,
+        // so the budget's backstop for a body never pulled is stopped: a slow client keeps its
+        // page counted to the end.
         val body = fs2.Stream.exec(pageBudget.pulled(rid)) ++
           resp.body.chunkLimit(WriteChunkBytes).unchunks
-        decorate(resp, rid).withBodyStream(body.onFinalize(pageBudget.release(rid)))
+        withTrailers(
+          decorate(resp, rid).withBodyStream(body.onFinalize(pageBudget.release(rid))),
+          trailers
+        )
       }
       .guaranteeCase {
         case cats.effect.Outcome.Succeeded(_) => IO.unit
@@ -178,26 +203,37 @@ object RestEdgeRoutes:
     req.uri.path.segments.map(_.decoded()).dropWhile(_.isEmpty).headOption.contains(Prefix)
 
   /** The four routes bound to the handlers. */
-  def serverEndpoints(h: RestEdgeHandlers): List[ServerEndpoint[Any, IO]] =
+  def serverEndpoints(h: RestEdgeHandlers): List[ServerEndpoint[RestEdgeEndpoints.Caps, IO]] =
     List(
       RestEdgeEndpoints.listSchemas.serverLogic { case (t, db, req) =>
-        h.schemas(t, db, req).map(toTapir)
+        h.schemas(t, db, req).map(toTapir(req))
       },
       RestEdgeEndpoints.listTables.serverLogic { case (t, db, s, req) =>
-        h.tables(t, db, s, req).map(toTapir)
+        h.tables(t, db, s, req).map(toTapir(req))
       },
       RestEdgeEndpoints.describeTable.serverLogic { case (t, db, s, tb, req) =>
-        h.table(t, db, s, tb, req).map(toTapir)
+        h.table(t, db, s, tb, req).map(toTapir(req))
       },
       RestEdgeEndpoints.readRows.serverLogic { case (t, db, s, tb, req) =>
-        h.rows(t, db, s, tb, req).map(toTapir)
+        h.rows(t, db, s, tb, req).map(toTapir(req))
       }
     )
 
-  /** A body goes out as the encoder's own bytes, with their `Content-Length`. */
-  private[rest] def toTapir(
+  /** A buffered body goes out as the encoder's own bytes (wrapped, never copied), with their
+    * `Content-Length`; a streamed one goes out chunked, its trailers handed to the routes through
+    * the request's slot.
+    */
+  def toTapir(req: RestRequest)(
       out: Either[RestEdgeHandlers.Failure, RestOk]
   ): Either[RestEdgeEndpoints.Error, (List[sttp.model.Header], RestEdgeEndpoints.Body)] =
-    out.map(ok =>
-      (ok.headers :+ sttp.model.Header("Content-Length", ok.bytes.length.toString), ok.bytes.buffer)
-    )
+    out.map { ok =>
+      ok.content match
+        case RestBody.Buffered(bytes) =>
+          (
+            ok.headers :+ sttp.model.Header("Content-Length", bytes.length.toString),
+            fs2.Stream.chunk(fs2.Chunk.byteBuffer(bytes.buffer))
+          )
+        case RestBody.Streamed(bytes, trailers, _) =>
+          req.trailers.set(trailers)
+          (ok.headers, bytes)
+    }
