@@ -34,11 +34,12 @@ import scala.jdk.CollectionConverters.*
   * overridden, dictionary lookup included, so dictionary-encoded columns resolve against `inner`'s
   * current dictionaries.
   *
-  * `close` releases this reader's root only. `inner` belongs to the query result, whose single
-  * finalizer closes it. It is safe from any thread (DuckDB's release of an exported stream calls it
-  * on its own): a read in progress keeps the root until it returns, then fails. Once closed before
-  * its end, the reader fails every read rather than answer false, which would read as the end of
-  * the page.
+  * `close` releases this reader's root and gives back `inner`'s batches, kept since the view was
+  * made ([[CappedArrowReader.apply]]), never `inner` itself. `inner` belongs to the query result,
+  * whose single finalizer closes it. It is safe from any thread (DuckDB's release of an exported
+  * stream calls it on its own): a read in progress keeps the root until it returns, then fails.
+  * Once closed before its end, the reader fails every read rather than answer false, which would
+  * read as the end of the page.
   */
 final class CappedArrowReader private (
     inner: ArrowReader,
