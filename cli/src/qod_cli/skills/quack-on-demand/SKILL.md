@@ -2779,17 +2779,21 @@ more = table.num_rows == int(r.headers["X-QoD-Limit"])   # then ask again with o
   node delivers its batches, with bounded memory. `X-QoD-Limit`, sent up front, is the
   effective row limit `min(limit or QOD_DATA_EDGE_DEFAULT_LIMIT, QOD_DATA_EDGE_MAX_ROWS, the
   token's maxRows)`: a page holding exactly that many rows may continue, so ask again with
-  `offset` (and `order`). `Content-Range` and `X-QoD-Truncated` come too, as HTTP TRAILERS
+  `offset` (and `order`). The range, as `X-QoD-Content-Range: <first>-<last>/*` (HTTP
+  forbids `Content-Range` in a trailer), and `X-QoD-Truncated` come too, as HTTP TRAILERS
   after the body, but browsers, many clients and nginx drop trailers: do not rely on them. A
   stream that reaches `QOD_DATA_EDGE_MAX_RESPONSE_BYTES` with rows left is ABORTED (the
   connection drops without the terminating chunk), never ended as if complete: lower
   `limit` until a page fits (a page that outgrows the cap before its first byte answers 400
   `invalid_parameter` on `limit`). A clean end means a whole page. An answer still running
   `QOD_DATA_EDGE_MAX_STREAM_SEC` (600 s) after its result arrived (a slow reader, a stalled
-  node) is aborted too, or answered 504 if its first batch has not come. At most
+  node) is aborted too, or answered 504 if its first batch has not come. That deadline is
+  what bounds a stream: `QOD_DATA_EDGE_STMT_TIMEOUT_SEC` and the token's `stmtTimeoutMs`
+  bound only the wait for the result (as on FlightSQL). At most
   `QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET` (2) Parquet bodies are written at once, one per user
   (429 `too_many_requests` past either): each runs an in-process DuckDB limited to 64 MB
-  outside the JVM heap. Views keep their rules in these formats too.
+  outside the JVM heap, with no spilling to disk (a page that outgrows it is aborted: lower
+  `limit`). Views keep their rules in these formats too.
 
 Things to know:
 
@@ -2861,7 +2865,8 @@ Things to know:
   origins (`https://app.example.com,http://localhost:5173`) or `*`; a malformed entry, or
   `*` mixed with origins, stops the manager at boot. Allowed origins may send `GET` with
   `Authorization` and `Accept`, and read `X-QoD-Snapshot`, `X-QoD-Truncated`, `X-QoD-Limit`,
-  `Content-Range`, `X-Request-Id` and `Retry-After` (not trailers: page by `X-QoD-Limit`).
+  `Content-Range` (of a buffered page), `X-Request-Id` and `Retry-After` (not the trailers of
+  a streamed page: page by `X-QoD-Limit`).
   Credentials (cookies) are never allowed: the app sends the token itself, with
   `credentials: 'omit'`. Only `/data/` answers carry CORS headers. The proxy in front must
   let `OPTIONS` through. Helm: `dataEdge.corsAllowedOrigins`.

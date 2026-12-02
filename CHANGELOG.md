@@ -43,16 +43,20 @@
   not offered on a Windows manager) are written as the node delivers its batches, chunked, with
   bounded memory; the listings and the table detail stay JSON or CSV (`406` otherwise). A streamed
   answer carries `X-QoD-Limit` up front, the effective row limit (a page holding that many rows may
-  continue: ask again with `offset`), and `Content-Range` / `X-QoD-Truncated` as HTTP trailers,
-  which many clients and proxies drop. A stream that reaches `QOD_DATA_EDGE_MAX_RESPONSE_BYTES` with
+  continue: ask again with `offset`), and `X-QoD-Content-Range` (the range a buffered page sends as
+  `Content-Range`, which HTTP forbids in a trailer) / `X-QoD-Truncated` as HTTP trailers, which
+  many clients and proxies drop. A stream that reaches `QOD_DATA_EDGE_MAX_RESPONSE_BYTES` with
   rows left is aborted (no terminating chunk), never ended as a whole page; a page over the cap
   before its first byte is `400 invalid_parameter` on `limit`. `QOD_DATA_EDGE_MAX_STREAM_SEC` (600 s,
   at least `QOD_DATA_EDGE_STMT_TIMEOUT_SEC`) bounds a streamed answer from its result's arrival: a
-  first batch still missing then is a `504`, a body still being written is aborted. Parquet is
-  written by an in-process DuckDB (64 MB outside the heap, external access off) into a pipe, at
+  first batch still missing then is a `504`, a body still being written is aborted; the statement
+  timeout and a token's `stmtTimeoutMs` bound the wait for the result, not the stream, as on
+  FlightSQL. An admin kill or a token revocation between two batches aborts the stream too, never
+  ends it as a whole page. Parquet is written by an in-process DuckDB (64 MB outside the heap, no
+  spilling to disk, external access off) into a pipe, at
   most `QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET` (2) at once and one per user (`429
-  too_many_requests`). A streamed page holds the same share of the page budget as a buffered one
-  until its body ends.
+  too_many_requests`). A streamed Arrow page holds the same share of the page budget as a buffered
+  one until its body ends; a Parquet page, whose rows are written off-heap, 192 KiB.
 
 - **CORS on the REST data edge** (starlake-ai/qod#120, slice 2). `QOD_DATA_EDGE_CORS_ALLOWED_ORIGINS`
   (exact `scheme://host[:port]` origins or `*`; empty, the default, keeps CORS off) answers
