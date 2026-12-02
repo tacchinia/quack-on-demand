@@ -34,11 +34,11 @@ import scala.util.Try
   * needs. A row much wider than the first batch's can still outgrow the instance's memory limit;
   * the COPY then fails and the stream aborts.
   *
-  * The in-process instance is locked down before the scan: one thread, a memory limit
-  * ([[MemoryLimit]], outside the JVM heap), no extension install or autoload, external access off
-  * with only the pipe's private directory allowed, and the configuration locked. The only SQL it
-  * runs is fixed text naming the pipe. The edge bounds how many run at once
-  * (`maxConcurrentParquet`, and one per principal).
+  * The in-process instance is locked down before the scan ([[lockDown]]): no spilling to disk, one
+  * thread, a memory limit ([[MemoryLimit]], outside the JVM heap), no extension install or
+  * autoload, external access off with only the pipe's private directory allowed, and the
+  * configuration locked. The only SQL it runs is fixed text naming the pipe. The edge bounds how
+  * many run at once (`maxConcurrentParquet`, and one per principal).
   *
   * A named pipe needs a POSIX host ([[RestParquetWriter.available]]); elsewhere (Windows) Parquet
   * is not offered and asking for it is the usual 406.
@@ -215,6 +215,23 @@ object RestParquetWriter extends LazyLogging:
   private val NoPoll: Poll[IO] = new Poll[IO]:
     def apply[A](fa: IO[A]): IO[A] = fa
 
+  /** The settings an instance gets before it scans anything, in order. Spilling is off
+    * (`temp_directory` empty): an in-memory instance would otherwise spill to `.tmp` under the
+    * manager's working directory, a folder every concurrent write shares and that external access
+    * being off still allows. A write that outgrows [[MemoryLimit]] fails instead, and its stream
+    * aborts.
+    */
+  private[rest] def lockDown(dir: Path): List[String] = List(
+    "SET temp_directory = ''",
+    "SET threads = 1",
+    s"SET memory_limit = '$MemoryLimit'",
+    "SET autoinstall_known_extensions = false",
+    "SET autoload_known_extensions = false",
+    s"SET allowed_directories = [${SqlLiterals.duckdbLiteral(dir.toString + "/")}]",
+    "SET enable_external_access = false",
+    "SET lock_configuration = true"
+  )
+
   /** Everything one write holds, filled in as the open proceeds, and the two ways out: [[abort]]
     * (through [[reads]]) forces what may block, [[teardown]] releases in order.
     */
@@ -250,15 +267,7 @@ object RestParquetWriter extends LazyLogging:
         .getConnection("jdbc:duckdb:", InProcessDuckDb.properties)
         .asInstanceOf[DuckDBConnection]
       stmt = conn.createStatement()
-      List(
-        "SET threads = 1",
-        s"SET memory_limit = '$MemoryLimit'",
-        "SET autoinstall_known_extensions = false",
-        "SET autoload_known_extensions = false",
-        s"SET allowed_directories = [${SqlLiterals.duckdbLiteral(dir.toString + "/")}]",
-        "SET enable_external_access = false",
-        "SET lock_configuration = true"
-      ).foreach(stmt.execute)
+      lockDown(dir).foreach(stmt.execute)
       val alloc = capped.getVectorSchemaRoot.getFieldVectors.get(0).getAllocator
       stream = ArrowArrayStream.allocateNew(alloc)
       Data.exportArrayStream(alloc, capped, stream)
