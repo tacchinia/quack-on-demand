@@ -110,8 +110,15 @@ object RestParquetWriter extends LazyLogging:
     else math.max(1L, math.min(RowGroupRows.toLong, RowGroupTargetBytes * rows / bytes)).toInt
 
   private val ChunkBytes = 64 * 1024
-  private val PipeName   = "rows.parquet"
-  private val TableName  = "rest_rows"
+
+  /** The heap a Parquet body holds while it is written: the chunk being read from the pipe, its
+    * copy handed out, and the one before it still being written to the socket. The rows and the
+    * file being built live off-heap, in the Arrow allocator and the in-process DuckDB (bounded by
+    * [[MemoryLimit]]), so this, not an Arrow page's twice the byte cap, is its page-budget share.
+    */
+  val HeapBytes: Long   = 3L * ChunkBytes
+  private val PipeName  = "rows.parquet"
+  private val TableName = "rest_rows"
 
   /** Whether this host can stream Parquet: a POSIX file system and a working `mkfifo`. Probed once.
     */

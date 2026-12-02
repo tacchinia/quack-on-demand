@@ -1739,6 +1739,17 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     fx.closes.get shouldBe 2
   }
 
+  it should "keep of the page budget what a Parquet body holds on the heap, not an Arrow page's share" in {
+    assumeParquet()
+    val pages = budget() // a page reserves twice 1 MiB
+    val fx    = fixture(dataRows = 50, pageBudget = pages)
+    val ok    = okOf(rows(fx, "customer", "format=parquet"))
+    // The rows are written off-heap by the in-process DuckDB; the body holds its pipe chunks.
+    pages.heldKiB("rid-0001") shouldBe Some(RestParquetWriter.HeapBytes / 1024)
+    drain(streamedOf(ok))
+    pages.release("rid-0001").unsafeRunSync()
+  }
+
   it should "answer 400 when the byte cap is reached before the first byte" in {
     assumeParquet()
     // 3000 rows in batches of 1024: the first batch alone is past the cap.
