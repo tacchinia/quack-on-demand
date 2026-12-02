@@ -41,6 +41,9 @@ final class RestPageBudget private (
   /** Whether request `rid` holds part of the budget. */
   def holds(rid: String): Boolean = held.synchronized(held.contains(rid))
 
+  /** What request `rid` holds, in KiB (for specs). */
+  private[rest] def heldKiB(rid: String): Option[Long] = held.synchronized(held.get(rid).map(_.kiB))
+
   /** Reserves a page's worst case for request `rid`, waiting at most `wait`; false when none came
     * free in time.
     *

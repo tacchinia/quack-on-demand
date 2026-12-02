@@ -422,7 +422,14 @@ final class RestEdgeHandlers(
                   else encoding(req.requestId, f, limit, deadline)(qr).map(_.map(Left(_)))
                 }
               }
-              held = out.fold(_.bytes.capacity.toLong, _ => 2L * cfg.maxResponseBytes)
+              // A streamed Arrow body holds up to twice the byte cap (CappedArrowReader); a Parquet
+              // body, whose rows are written off-heap, its pipe chunks.
+              held = out.fold(
+                _.bytes.capacity.toLong,
+                _ =>
+                  if f == RestFormat.Parquet then RestParquetWriter.HeapBytes
+                  else 2L * cfg.maxResponseBytes
+              )
               _     <- io(pageBudget.settle(req.requestId, held))
               after <- io(latestSnapshot(tenant, t.td, req.requestId))
             yield (out, shownSnapshot(loc, before, after))
