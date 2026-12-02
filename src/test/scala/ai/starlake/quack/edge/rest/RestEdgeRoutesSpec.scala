@@ -434,3 +434,174 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
     resp.body.compile.drain.attempt.unsafeRunSync().isLeft shouldBe true
     budget.holds(rid) shouldBe false
   }
+
+  // ---- CORS -------------------------------------------------------------------------------------
+
+  private val App = "https://app.example.com"
+
+  private def withOrigins(origins: String, endpoints: List[ServerEndpoint[RestEdgeEndpoints.Caps, IO]] = canned, max: Int = 8) =
+    new RestEdgeRoutes(cfg(max).copy(corsAllowedOrigins = origins), endpoints)
+
+  private def preflight(
+      routes: RestEdgeRoutes,
+      origin: String,
+      method: String = "GET",
+      path: String = RowsPath
+  ): Response[IO] =
+    run(
+      request(
+        path,
+        Method.OPTIONS,
+        List(
+          "Origin"                         -> origin,
+          "Access-Control-Request-Method"  -> method,
+          "Access-Control-Request-Headers" -> "authorization"
+        )
+      ),
+      routes
+    )._1
+
+  "CORS" should "be off by default: no CORS header, and a preflight stays a 405" in {
+    val (resp, _) = get(RowsPath, "Origin" -> App)
+    resp.status.code shouldBe 200
+    header(resp, "Access-Control-Allow-Origin") shouldBe None
+    header(resp, "Vary") shouldBe Some("Authorization")
+    preflight(edge, App).status.code shouldBe 405
+  }
+
+  it should "answer an allowed origin's preflight for GET with Authorization and Accept" in {
+    val resp = preflight(withOrigins(App), App)
+    resp.status.code shouldBe 204
+    header(resp, "Access-Control-Allow-Origin") shouldBe Some(App)
+    header(resp, "Access-Control-Allow-Methods") shouldBe Some("GET")
+    header(resp, "Access-Control-Allow-Headers") shouldBe Some("Authorization, Accept")
+    header(resp, "Access-Control-Max-Age") shouldBe Some(RestCors.MaxAgeSec.toString)
+    header(resp, "Access-Control-Allow-Credentials") shouldBe None
+    header(resp, "Vary").getOrElse("") should include("Origin")
+    assertEdgeHeaders(resp)
+  }
+
+  it should "answer a preflight ahead of the in-flight cap and without reaching a route" in {
+    val (entered, gate) = (Deferred.unsafe[IO, Unit], Deferred.unsafe[IO, Unit])
+    val reached         = new java.util.concurrent.atomic.AtomicInteger()
+    val one             = withOrigins(
+      App,
+      List(RestEdgeEndpoints.readRows.serverLogic { case (t, _, _, _, req) =>
+        IO(reached.incrementAndGet()) *> entered.complete(()).attempt *> gate.get *>
+          IO.pure(ok(echo(t, req).noSpaces))
+      }),
+      max = 1
+    )
+    val app     = one.routes.orNotFound
+    val program =
+      for
+        first <- app.run(request(RowsPath)).start
+        _     <- entered.get.timeout(5.seconds)
+        pre   <- IO(preflight(one, App))
+        // Even under a path no route serves.
+        other <- IO(preflight(one, App, path = "/data/v1/nope"))
+        _     <- gate.complete(())
+        _     <- first.joinWithNever.timeout(5.seconds)
+      yield (pre, other)
+    val (pre, other) = program.unsafeRunSync()
+    pre.status.code shouldBe 204
+    other.status.code shouldBe 204
+    reached.get() shouldBe 1
+  }
+
+  it should "grant nothing to another origin, or to another method" in {
+    val routes = withOrigins(App)
+    val other  = preflight(routes, "https://evil.example")
+    other.status.code shouldBe 204
+    header(other, "Access-Control-Allow-Origin") shouldBe None
+    header(other, "Access-Control-Allow-Methods") shouldBe None
+    val post = preflight(routes, App, method = "POST")
+    post.status.code shouldBe 204
+    header(post, "Access-Control-Allow-Origin") shouldBe None
+    header(post, "Access-Control-Expose-Headers") shouldBe None
+  }
+
+  it should "keep an OPTIONS that is not a preflight a 405" in {
+    val routes = withOrigins(App)
+    run(request(RowsPath, Method.OPTIONS), routes)._1.status.code shouldBe 405
+    run(request(RowsPath, Method.OPTIONS, List("Origin" -> App)), routes)._1.status.code shouldBe
+      405
+  }
+
+  it should "mark every response, errors included, and expose the edge's headers to the origin" in {
+    val routes   = withOrigins(App)
+    val (ok, _)  = run(request(RowsPath, headers = List("Origin" -> App)), routes)
+    ok.status.code shouldBe 200
+    header(ok, "Access-Control-Allow-Origin") shouldBe Some(App)
+    header(ok, "Access-Control-Expose-Headers") shouldBe Some(RestCors.ExposeHeaders)
+    header(ok, "Access-Control-Expose-Headers").getOrElse("") should include("X-QoD-Limit")
+    header(ok, "Access-Control-Allow-Credentials") shouldBe None
+    header(ok, "Vary") shouldBe Some("Authorization, Origin")
+    for (path, code) <- List(
+        "/data/v1/nope"                                          -> 404,
+        "/data/v1/tenant/acme/database/acme_lake/schemas"        -> 404,
+        "/data/v1/tenant/acme/database/acme_lake/schemas/main/tables" -> 500
+      )
+    do
+      withClue(path) {
+        val (err, _) = run(request(path, headers = List("Origin" -> App)), routes)
+        err.status.code shouldBe code
+        header(err, "Access-Control-Allow-Origin") shouldBe Some(App)
+        header(err, "Vary").getOrElse("") should include("Origin")
+      }
+    val (refused, _) = run(request(RowsPath, Method.POST, List("Origin" -> App)), routes)
+    refused.status.code shouldBe 405
+    header(refused, "Access-Control-Allow-Origin") shouldBe Some(App)
+    val (other, _) = run(request(RowsPath, headers = List("Origin" -> "https://evil.example")), routes)
+    header(other, "Access-Control-Allow-Origin") shouldBe None
+    header(other, "Vary") shouldBe Some("Authorization, Origin")
+  }
+
+  it should "merge Origin into the Vary a handler set, once" in {
+    def varying(v: String) = withOrigins(
+      App,
+      List(RestEdgeEndpoints.readRows.serverLogic { _ =>
+        IO.pure(
+          RestEdgeRoutes.toTapir(RestRequest(Nil, None, "", ""))(
+            Right(
+              RestOk(
+                List(Header("Content-Type", "application/json"), Header("Vary", v)),
+                BodyBytes.of("[]")
+              )
+            )
+          )
+        )
+      })
+    )
+    header(get(RowsPath, "Origin" -> App)._1, "Vary") shouldBe Some("Authorization")
+    header(run(request(RowsPath, headers = List("Origin" -> App)), varying("Authorization, Accept"))._1, "Vary") shouldBe
+      Some("Authorization, Accept, Origin")
+    header(run(request(RowsPath, headers = List("Origin" -> App)), varying("Authorization, origin"))._1, "Vary") shouldBe
+      Some("Authorization, origin")
+  }
+
+  it should "answer * to any origin when configured with a star, never with credentials" in {
+    val (resp, _) =
+      run(request(RowsPath, headers = List("Origin" -> "https://anywhere.example")), withOrigins("*"))
+    header(resp, "Access-Control-Allow-Origin") shouldBe Some("*")
+    header(resp, "Access-Control-Allow-Credentials") shouldBe None
+    header(preflight(withOrigins("*"), "https://anywhere.example"), "Access-Control-Allow-Origin") shouldBe
+      Some("*")
+  }
+
+  it should "leave every request outside /data/ unclaimed, a preflight included" in {
+    val routes = withOrigins("*")
+    for path <- List("/api/tenant/list", "/mcp", "/ui/") do
+      withClue(path) {
+        routes.routes
+          .run(
+            request(
+              path,
+              Method.OPTIONS,
+              List("Origin" -> App, "Access-Control-Request-Method" -> "GET")
+            )
+          )
+          .value
+          .unsafeRunSync() shouldBe None
+      }
+  }

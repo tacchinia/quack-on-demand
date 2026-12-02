@@ -25,6 +25,8 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
     defaults.maxConcurrentRequests shouldBe 256
     defaults.maxStreamSec shouldBe 600
     defaults.maxConcurrentParquet shouldBe 2
+    defaults.corsAllowedOrigins shouldBe ""
+    defaults.cors.enabled shouldBe false
   }
 
   it should "read camelCase overrides through the Main ProductHint" in {
@@ -103,6 +105,30 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
       .at("quack-data-edge")
       .loadOrThrow[RestEdgeConfig] match
       case c => (c.maxStreamSec, c.maxConcurrentParquet) shouldBe (120, 5)
+  }
+
+  it should "refuse a malformed CORS origin or a star among origins, naming its env var" in {
+    val on = defaults.copy(enabled = true)
+    for raw <- List("example.com", "https://a.example/path", "*, https://a.example") do
+      withClue(raw) {
+        val msg = RestEdgeConfig.validate(on.copy(corsAllowedOrigins = raw), hold).left.toOption
+        msg.getOrElse("") should include("QOD_DATA_EDGE_CORS_ALLOWED_ORIGINS")
+        msg.getOrElse("") should startWith("quack-data-edge: ")
+      }
+    RestEdgeConfig.validate(on.copy(corsAllowedOrigins = "https://app.example.com"), hold) shouldBe
+      Right(())
+    RestEdgeConfig.validate(on.copy(corsAllowedOrigins = "*"), hold) shouldBe Right(())
+    // A disabled edge is never checked.
+    RestEdgeConfig.validate(defaults.copy(corsAllowedOrigins = "nope"), hold) shouldBe Right(())
+  }
+
+  it should "read corsAllowedOrigins as a camelCase override, parsed once into cors" in {
+    val c = ConfigSource
+      .string("""quack-data-edge { corsAllowedOrigins = "https://App.example.com:443" }""")
+      .withFallback(ConfigSource.default)
+      .at("quack-data-edge")
+      .loadOrThrow[RestEdgeConfig]
+    c.cors.origins shouldBe Set("https://app.example.com")
   }
 
   private val meta = Map("pgHost" -> "localhost", "pgPort" -> "5432", "dbName" -> "qod")
