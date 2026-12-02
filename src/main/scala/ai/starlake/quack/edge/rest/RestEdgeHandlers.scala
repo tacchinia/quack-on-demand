@@ -60,9 +60,14 @@ object RestEdgeHandlers:
 
   private object RowEncoder:
     /** Opens the encoder of `qr` in `format`, its first bytes in hand. Every wait on the node goes
-      * through `poll` as a forcible read ([[ForcedReads]]), whose abort closes `qr` (its usual
-      * close, the one an admin kill uses): a cancel, or a `poll` that bounds the wait, ends the
-      * open promptly, with the encoder released.
+      * through `poll` as a forcible read ([[ForcedReads]]), whose abort closes `qr`'s reader (the
+      * close an admin kill uses, which disconnects from the node): a cancel, or a `poll` that
+      * bounds the wait, ends the open promptly, with the encoder released.
+      *
+      * The abort closes the READER, never `qr` itself: `qr`'s close also gives back the node call's
+      * share of the principal's in-flight slot ([[releasingOnClose]]), and the read the abort
+      * forces may still be running on the node. That share goes only with the body's final release,
+      * which waits for the last read first.
       */
     def open(
         format: RestFormat,
@@ -71,7 +76,7 @@ object RestEdgeHandlers:
         maxBytes: Long,
         poll: Poll[IO]
     ): IO[RowEncoder] =
-      val kill = IO.blocking(qr.close())
+      val kill = IO.blocking(qr.rows.close())
       format match
         case RestFormat.Parquet =>
           RestParquetWriter.opening(qr.rows, limit, maxBytes, kill, poll).map { w =>

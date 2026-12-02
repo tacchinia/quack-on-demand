@@ -87,6 +87,36 @@ class ForcedReadsSpec extends AnyFlatSpec with Matchers:
     interrupted.get shouldBe true
   }
 
+  it should "interrupt the read and end the wait while unblock itself blocks" in {
+    // Closing a node result sends a DISCONNECT that a node accepting TCP may never answer.
+    val hang        = new CountDownLatch(1)
+    val unblocking  = new CountDownLatch(1)
+    val reads       = new ForcedReads(IO.blocking { unblocking.countDown(); hang.await() }.void)
+    val interrupted = new AtomicBoolean(false)
+    val started     = new CountDownLatch(1)
+    try
+      val t0  = System.nanoTime()
+      val out = IO.monotonic
+        .flatMap { now =>
+          IO.uncancelable { poll =>
+            reads(ForcedReads.within(poll, now + 200.millis)) {
+              started.countDown()
+              try Thread.sleep(10000)
+              catch case _: InterruptedException => interrupted.set(true)
+            }
+          }
+        }
+        .attempt
+        .unsafeToFuture()
+      val result = scala.concurrent.Await.result(out, 5.seconds)
+      result.left.toOption.get shouldBe a[TimeoutException]
+      millisSince(t0) should be < 2000L
+      scala.concurrent.Await.result(reads.settled.unsafeToFuture(), 5.seconds)
+      interrupted.get shouldBe true
+      unblocking.await(5, TimeUnit.SECONDS) shouldBe true
+    finally hang.countDown()
+  }
+
   "within" should "let a wait that ends in time through" in {
     val out = IO.monotonic.flatMap { now =>
       IO.uncancelable(poll => ForcedReads.within(poll, now + 5.seconds)(IO.pure("ok")))

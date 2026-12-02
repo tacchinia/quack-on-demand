@@ -232,7 +232,9 @@ object RestParquetWriter extends LazyLogging:
 
     /** The node read (the first batch) and the pipe reads; forcing one forces the whole write. */
     val reads: ForcedReads = new ForcedReads(
-      kill.attempt *> IO.blocking {
+      // `kill` may block (a DISCONNECT a node never answers): started, never waited for, so the
+      // pipe and the COPY are forced whatever it does.
+      kill.attempt.start *> IO.blocking {
         closeIn()
         Option(stmt).foreach(s => Try(s.cancel()))
       } *> IO.defer(Option(copy).fold(IO.unit)(_.cancel.start.void))

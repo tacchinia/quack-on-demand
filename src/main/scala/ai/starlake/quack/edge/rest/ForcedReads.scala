@@ -11,12 +11,13 @@ import scala.concurrent.duration.*
   *
   * Cancelling an `IO.blocking` read waits for it to return, which a stalled node may never let it
   * do. Here each read runs on its own interruptible fiber and the caller waits on that fiber's join
-  * under `poll`. When the wait is cancelled or fails (a deadline), [[abort]] runs `unblock`
-  * (closing what the read is blocked on: the node result, through its usual close, which is also
-  * how an admin kill ends a statement) and interrupts the reading thread (which ends a JDK HTTP
-  * client read and a sleep), without waiting for either. `unblock` therefore runs while the read
-  * may still be inside what it closes, which must tolerate that: the chained Quack reader marks
-  * itself closed and leaves the release of its batches to the reading thread.
+  * under `poll`. When the wait is cancelled or fails (a deadline), [[abort]] starts `unblock`
+  * (closing what the read is blocked on: the node result's reader, through its usual close, which
+  * is also how an admin kill ends a statement) and interrupts the reading thread (which ends a JDK
+  * HTTP client read and a sleep), without waiting for either: `unblock` can itself block on a node
+  * that never answers its DISCONNECT. `unblock` therefore runs while the read may still be inside
+  * what it closes, which must tolerate that: the chained Quack reader marks itself closed and
+  * leaves the release of its batches to the reading thread.
   *
   * Whoever releases what the reads use waits for the last one first ([[settled]]), so nothing is
   * closed under a read still running. A read that neither the close nor the interrupt can end (a
@@ -37,10 +38,14 @@ final class ForcedReads(unblock: IO[Unit]):
       IO(last.set(Some(f))) *> poll(f.joinWithNever).onError(_ => abort).onCancel(abort)
     }
 
-  /** Makes the outstanding read return: `unblock`, then an interrupt, not waited for. Once. */
+  /** Makes the outstanding read return: `unblock` and an interrupt, both started and neither waited
+    * for. Once. `unblock` may itself block (closing a node result sends a DISCONNECT the node may
+    * never answer), so it runs on a fiber of its own: the interrupt, and whatever the caller does
+    * next (a deadline's answer, a cancel), never wait for it.
+    */
   def abort: IO[Unit] =
     IO(aborted.compareAndSet(false, true)).ifM(
-      unblock.attempt *> IO.defer(last.get.fold(IO.unit)(_.cancel.start.void)),
+      unblock.attempt.start *> IO.defer(last.get.fold(IO.unit)(_.cancel.start.void)),
       IO.unit
     )
 
