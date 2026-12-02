@@ -106,6 +106,9 @@ object RestEdgeInstruments:
     case UserCap      extends Rejection("user_cap")
     case ParquetCap   extends Rejection("parquet_cap")
     case OidcBusy     extends Rejection("oidc_busy")
+    // A tenant's identity provider could not judge a token (its key set unreachable): the 503
+    // that says an outage is the provider's, not the edge's.
+    case AuthUnavailable extends Rejection("auth_unavailable")
 
   /** The duration buckets' upper bounds: a listing takes milliseconds, a streamed page up to
     * `maxStreamSec`.
