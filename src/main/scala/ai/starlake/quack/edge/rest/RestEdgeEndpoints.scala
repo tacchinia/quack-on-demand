@@ -190,7 +190,8 @@ object RestEdgeEndpoints:
           "row cap or the response byte cap cut the page. With `format=arrow` or `parquet` the rows are " +
           "streamed: `X-QoD-Limit`, the effective row limit min(limit, or " +
           "QOD_DATA_EDGE_DEFAULT_LIMIT when absent; QOD_DATA_EDGE_MAX_ROWS; token maxRows), " +
-          "comes up front, and a page holding that many rows may continue; `Content-Range` and " +
+          "comes up front, and a page holding that many rows may continue; the range, as " +
+          "`X-QoD-Content-Range` (a trailer may not carry `Content-Range`), and " +
           "`X-QoD-Truncated` follow as HTTP trailers, which many clients and proxies drop. A " +
           "stream that reaches the response byte cap with rows left is aborted (no terminating " +
           "chunk), never ended cleanly: lower `limit` to page under it. A stream still running " +

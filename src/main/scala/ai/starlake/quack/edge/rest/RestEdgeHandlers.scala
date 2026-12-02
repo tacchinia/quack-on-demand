@@ -42,6 +42,17 @@ object RestEdgeHandlers:
     */
   private val UnstartedFloor: FiniteDuration = 30.seconds
 
+  /** A buffered page's range: `<first>-<last>/*`, or `*/*` for an empty page. */
+  val ContentRange = "Content-Range"
+
+  /** A streamed page's range, the same value as a trailer: `Content-Range` is one of the fields RFC
+    * 9110 (section 6.5.1) forbids in a trailer section, so the edge does not send it there.
+    */
+  val TrailerContentRange = "X-QoD-Content-Range"
+
+  /** What a streamed page's `Trailer` header announces. */
+  val StreamedTrailers = s"$TrailerContentRange, X-QoD-Truncated"
+
   /** A streamed format's encoder over one result: its bytes from the first one on, what it counted,
     * how to force it to stop, and the release of what it holds (never the result itself, which its
     * owner closes after).
@@ -438,15 +449,22 @@ final class RestEdgeHandlers(
         yield
           // Truncated when the byte cap, or a server or token row cap (not the client's own limit),
           // cut the page.
-          def paging(rows: Long, more: Boolean, cut: Boolean): List[Header] =
+          // `rangeHeader`: `Content-Range` on a buffered page; a streamed one sends the range as
+          // the trailer `X-QoD-Content-Range`, since RFC 9110 (6.5.1) forbids `Content-Range` in
+          // trailers and a compliant client or proxy would drop it, or worse, act on it.
+          def paging(rows: Long, more: Boolean, cut: Boolean, rangeHeader: String): List[Header] =
             val range = if rows == 0 then "*/*" else s"${q.offset}-${q.offset.toLong + rows - 1}/*"
             val truncated = cut || (more && q.limit.forall(_ > limit))
-            Header("Content-Range", range) ::
+            Header(rangeHeader, range) ::
               Option.when(truncated)(Header("X-QoD-Truncated", "true")).toList
           val head = baseHeaders(f, pinned(t, q, loc)) ++
             sn.map(id => Header("X-QoD-Snapshot", id.toString))
           out match
-            case Left(enc) => RestOk(head ++ paging(enc.rows.toLong, enc.more, enc.cut), enc.bytes)
+            case Left(enc) =>
+              RestOk(
+                head ++ paging(enc.rows.toLong, enc.more, enc.cut, RestEdgeHandlers.ContentRange),
+                enc.bytes
+              )
             case Right((bytes, w, unstarted)) =>
               // The row count is only known once the last batch is out, so the paging headers are
               // trailers, announced here. Many clients and proxies drop trailers: the effective row
@@ -454,9 +472,13 @@ final class RestEdgeHandlers(
               RestOk(
                 head ++ List(
                   Header("X-QoD-Limit", limit.toString),
-                  Header("Trailer", "Content-Range, X-QoD-Truncated")
+                  Header("Trailer", RestEdgeHandlers.StreamedTrailers)
                 ),
-                RestBody.Streamed(bytes, IO(paging(w.rows, w.more, w.cut)), unstarted)
+                RestBody.Streamed(
+                  bytes,
+                  IO(paging(w.rows, w.more, w.cut, RestEdgeHandlers.TrailerContentRange)),
+                  unstarted
+                )
               )
       }
     }.onCancel(IO.defer(orphaned.get))

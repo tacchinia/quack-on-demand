@@ -38,9 +38,10 @@ object RestCors:
   val AllowHeaders = "Authorization, Accept"
 
   /** The edge's own headers a script may read: the snapshot to page at, the paging signals (a
-    * streamed body's `Content-Range` and `X-QoD-Truncated` are trailers, which a browser does not
-    * expose, so `X-QoD-Limit` is the one that matters there), the request id to quote and the retry
-    * delay of a 429 or a 503.
+    * buffered page's `Content-Range` and `X-QoD-Truncated`; a streamed body sends its range as the
+    * trailer `X-QoD-Content-Range` and its `X-QoD-Truncated` as a trailer too, which a browser does
+    * not expose, so `X-QoD-Limit` is the one that matters there and the trailer names are not
+    * listed), the request id to quote and the retry delay of a 429 or a 503.
     */
   val ExposeHeaders =
     "X-QoD-Snapshot, X-QoD-Truncated, X-QoD-Limit, Content-Range, X-Request-Id, Retry-After"

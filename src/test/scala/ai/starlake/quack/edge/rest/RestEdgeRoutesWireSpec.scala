@@ -60,9 +60,14 @@ class RestEdgeRoutesWireSpec extends AnyFlatSpec with Matchers:
           RestOk(
             List(
               Header("Content-Type", "application/vnd.apache.arrow.stream"),
-              Header("Trailer", "Content-Range, X-QoD-Truncated")
+              Header("Trailer", RestEdgeHandlers.StreamedTrailers)
             ),
-            RestBody.Streamed(body, IO.pure(List(Header("X-QoD-Truncated", "true"))))
+            RestBody.Streamed(
+              body,
+              IO.pure(
+                List(Header("X-QoD-Content-Range", "0-2/*"), Header("X-QoD-Truncated", "true"))
+              )
+            )
           )
       budget.reserve(req.requestId, 1.second) *>
         budget.settle(req.requestId, 2048L) *>
@@ -103,8 +108,7 @@ class RestEdgeRoutesWireSpec extends AnyFlatSpec with Matchers:
       val out = new ByteArrayOutputStream()
       val buf = new Array[Byte](8192)
       var n   = 0
-      try
-        while { n = socket.getInputStream.read(buf); n >= 0 } do out.write(buf, 0, n)
+      try while { n = socket.getInputStream.read(buf); n >= 0 } do out.write(buf, 0, n)
       catch
         case _: SocketTimeoutException => ()
         case _: java.io.IOException    => () // a reset: the abort
@@ -154,12 +158,14 @@ class RestEdgeRoutesWireSpec extends AnyFlatSpec with Matchers:
       statusOf(resp) shouldBe 200
       headerOf(resp, "Transfer-Encoding").map(_.toLowerCase) shouldBe Some("chunked")
       headerOf(resp, "Content-Length") shouldBe None
-      headerOf(resp, "Trailer") shouldBe Some("Content-Range, X-QoD-Truncated")
+      headerOf(resp, "Trailer") shouldBe Some("X-QoD-Content-Range, X-QoD-Truncated")
       val body = bodyOf(resp)
       body should include("piece-1;")
       body should include("piece-3;")
       // The last chunk, then the trailer field, then the end of the message.
-      body should endWith("0\r\nX-QoD-Truncated: true\r\n\r\n")
+      body should endWith("0\r\nX-QoD-Content-Range: 0-2/*\r\nX-QoD-Truncated: true\r\n\r\n")
+      // Never `Content-Range`, which RFC 9110 forbids in a trailer section.
+      body should not include "\r\nContent-Range:"
       awaitReleased(lastRid)
     }
 
