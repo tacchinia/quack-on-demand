@@ -24,6 +24,7 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
     defaults.stmtTimeoutSec shouldBe 90
     defaults.maxConcurrentRequests shouldBe 256
     defaults.maxStreamSec shouldBe 600
+    defaults.maxConcurrentParquet shouldBe 2
   }
 
   it should "read camelCase overrides through the Main ProductHint" in {
@@ -60,7 +61,8 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
         "QOD_DATA_EDGE_MAX_RESPONSE_BYTES",
       on.copy(stmtTimeoutSec = 0)        -> "QOD_DATA_EDGE_STMT_TIMEOUT_SEC",
       on.copy(maxConcurrentRequests = 0) -> "QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS",
-      on.copy(maxStreamSec = 0)          -> "QOD_DATA_EDGE_MAX_STREAM_SEC"
+      on.copy(maxStreamSec = 0)          -> "QOD_DATA_EDGE_MAX_STREAM_SEC",
+      on.copy(maxConcurrentParquet = 0)  -> "QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET"
     )
     cases.foreach { case (cfg, env) =>
       withClue(env) {
@@ -94,13 +96,13 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
     RestEdgeConfig.validate(on.copy(maxStreamSec = 90), hold) shouldBe Right(())
   }
 
-  it should "read maxStreamSec as a camelCase override" in {
+  it should "read maxStreamSec and maxConcurrentParquet as camelCase overrides" in {
     ConfigSource
-      .string("quack-data-edge { maxStreamSec = 120 }")
+      .string("quack-data-edge { maxStreamSec = 120, maxConcurrentParquet = 5 }")
       .withFallback(ConfigSource.default)
       .at("quack-data-edge")
-      .loadOrThrow[RestEdgeConfig]
-      .maxStreamSec shouldBe 120
+      .loadOrThrow[RestEdgeConfig] match
+      case c => (c.maxStreamSec, c.maxConcurrentParquet) shouldBe (120, 5)
   }
 
   private val meta = Map("pgHost" -> "localhost", "pgPort" -> "5432", "dbName" -> "qod")

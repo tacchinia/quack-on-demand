@@ -122,7 +122,7 @@ object RestResponses:
       case RestFormat.Json => Json.arr(rows.map(r => Json.obj(columns.zip(r)*))*).noSpaces
       case RestFormat.Csv  => csv(columns, rows)
       // The listings negotiate JSON or CSV only (RestFormat.Documents).
-      case RestFormat.Arrow =>
+      case RestFormat.Arrow | RestFormat.Parquet =>
         throw new IllegalStateException("a streamed format is not a document format")
     RestOk(
       baseHeaders(fmt, pinned = false) ++ Option.when(more)(Header("X-QoD-Truncated", "true")),
@@ -138,6 +138,8 @@ object RestResponses:
     // Every 503 is retryable: a resume in progress, or a pool with no node to serve right now.
     val extra = e match
       case RestError.Unauthorized => List(Header("WWW-Authenticate", "Bearer"))
+      // A full cap frees up quickly.
+      case RestError.TooManyRequests                    => List(Header("Retry-After", "1"))
       case _ if status == StatusCode.ServiceUnavailable =>
         List(Header("Retry-After", RetryAfterSec.toString))
       case _ => Nil

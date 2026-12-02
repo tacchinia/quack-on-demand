@@ -43,7 +43,7 @@ enum RestError(val status: StatusCode, val code: String, val message: String):
       extends RestError(
         StatusCode.NotAcceptable,
         "unsupported_format",
-        "supported formats: json and csv, plus arrow on /rows"
+        "supported formats: json and csv, plus arrow and parquet on /rows"
       )
   // 410 / 422 / tag-404 from SnapshotSelector; see [[RestError.snapshot]].
   case Snapshot(override val status: StatusCode, override val code: String, msg: String)
@@ -64,6 +64,13 @@ enum RestError(val status: StatusCode, val code: String, val message: String):
         StatusCode.ServiceUnavailable,
         "edge_busy",
         "too many responses in flight, retry shortly"
+      )
+  // A per-principal or edge-wide concurrency cap (Parquet bodies); always `Retry-After: 1`.
+  case TooManyRequests
+      extends RestError(
+        StatusCode.TooManyRequests,
+        "too_many_requests",
+        "too many concurrent requests, retry shortly"
       )
   // Node exception text is never passed through; the handler appends the request id.
   case UpstreamError extends RestError(StatusCode.BadGateway, "upstream_error", "upstream error")

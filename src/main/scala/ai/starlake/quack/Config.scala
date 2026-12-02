@@ -1840,9 +1840,15 @@ final case class RestEdgeConfig(
     @field @ConfigField(
       envVar = "QOD_DATA_EDGE_MAX_STREAM_SEC",
       description =
-        "Longest a streamed /rows answer (format=arrow) may take, in seconds, from the moment its result arrives: a first batch still missing then is a 504, and a body still being written (a slow reader, a stalled node) is aborted. Must be at least QOD_DATA_EDGE_STMT_TIMEOUT_SEC."
+        "Longest a streamed /rows answer (format=arrow or parquet) may take, in seconds, from the moment its result arrives: a first batch still missing then is a 504, and a body still being written (a slow reader, a stalled node) is aborted. Must be at least QOD_DATA_EDGE_STMT_TIMEOUT_SEC."
     )
-    maxStreamSec: Int = 600
+    maxStreamSec: Int = 600,
+    @field @ConfigField(
+      envVar = "QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET",
+      description =
+        "Most format=parquet answers being written at once across the edge (one per user, whatever their tokens); past it a request gets 429 too_many_requests. Each runs an in-process DuckDB with a 64 MB memory limit outside the JVM heap."
+    )
+    maxConcurrentParquet: Int = 2
 )
 
 object RestEdgeConfig:
@@ -1885,6 +1891,7 @@ object RestEdgeConfig:
         ),
         atLeast(cfg.maxConcurrentRequests, 1, "QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS"),
         atLeast(cfg.maxStreamSec, 1, "QOD_DATA_EDGE_MAX_STREAM_SEC"),
+        atLeast(cfg.maxConcurrentParquet, 1, "QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET"),
         // A stream's deadline runs from the result's arrival; one shorter than the statement wait
         // would end a stream before a buffered page of the same statement would have timed out.
         Option.when(cfg.maxStreamSec >= 1 && cfg.maxStreamSec < cfg.stmtTimeoutSec)(
