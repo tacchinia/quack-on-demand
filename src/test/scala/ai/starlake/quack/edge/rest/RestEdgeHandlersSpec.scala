@@ -2390,6 +2390,104 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     assertOneSlotLeft(lim)
   }
 
+  /** A node result over `inner` whose second read blocks: on `gate`, deaf to the interrupt and to
+    * the close (a read inside a native library), unless `interruptible`. Its first close blocks on
+    * `hang` (a DISCONNECT the node never answers); a later close returns at once.
+    */
+  private final class HangingCloseReader(
+      inner: ArrowReader,
+      gate: CountDownLatch,
+      hang: CountDownLatch,
+      interruptible: Boolean
+  ) extends ArrowReader(TestArrow.sharedAllocator):
+    private var reads                     = 0
+    private val closing                   = new AtomicBoolean(false)
+    val readReturned                      = new AtomicBoolean(false)
+    override def loadNextBatch(): Boolean =
+      reads += 1
+      if reads == 2 then
+        if interruptible then Thread.sleep(10000)
+        else
+          var done = false
+          while !done do
+            try done = gate.await(10, TimeUnit.SECONDS)
+            catch case _: InterruptedException => ()
+        readReturned.set(true)
+      val more = inner.loadNextBatch()
+      if more then
+        val batch = new VectorUnloader(inner.getVectorSchemaRoot).getRecordBatch
+        try loadRecordBatch(batch)
+        finally batch.close()
+      more
+    override def close(closeReadSource: Boolean): Unit =
+      if closing.compareAndSet(false, true) then
+        hang.await(10, TimeUnit.SECONDS): Unit
+        super.close(closeReadSource)
+    override def bytesRead(): Long                 = inner.bytesRead()
+    override protected def closeReadSource(): Unit = inner.close()
+    override protected def readSchema(): Schema    = inner.getVectorSchemaRoot.getSchema
+
+  private def blockingClose(reader: => HangingCloseReader): AtomicInteger => Responder = closes =>
+    sql =>
+      if sql.endsWith("LIMIT 0") then defaultResponder(closes, 1)(sql)
+      else
+        IO {
+          val r = reader
+          Right(QueryResult(r, () => { closes.incrementAndGet(); r.close() }, "n-data", 1L))
+        }
+
+  it should "stay held by a stream aborted at maxStreamSec until its node read has returned" in {
+    val gate  = new CountDownLatch(1)
+    val hang  = new CountDownLatch(0)
+    val lim   = new UserLimiter(perUser = 1, total = 64)
+    val inner = TestArrow.readerFor("SELECT range::INTEGER AS c_id FROM range(3000)")
+    val fx    = fixture(
+      cfg = baseCfg.copy(maxStreamSec = 1),
+      respond =
+        Some(blockingClose(new HangingCloseReader(inner, gate, hang, interruptible = false))),
+      limiter = Some(lim)
+    )
+    val s       = streamedOf(okOf(rows(fx, "customer", "format=arrow&limit=3000")))
+    val drained = s.bytes.compile.drain.attempt.unsafeToFuture()
+    try
+      // Past the deadline the stream is aborted, but the node read it forced is still running:
+      // the node call's share of the slot is not given back under it.
+      Thread.sleep(1600)
+      lim.inFlight(("acme", "u-pat-1")) shouldBe 1
+    finally gate.countDown()
+    scala.concurrent.Await.result(drained, 5.seconds).left.toOption.get shouldBe
+      a[java.util.concurrent.TimeoutException]
+    awaitDrained(lim)
+    fx.closes.get shouldBe 2
+    assertOneSlotLeft(lim)
+  }
+
+  it should "abort a stream at maxStreamSec even when closing the node result blocks" in {
+    // A node that accepts TCP and never answers the DISCONNECT the close sends.
+    val hang  = new CountDownLatch(1)
+    val lim   = new UserLimiter(perUser = 1, total = 64)
+    val inner = TestArrow.readerFor("SELECT range::INTEGER AS c_id FROM range(3000)")
+    val fx    = fixture(
+      cfg = baseCfg.copy(maxStreamSec = 1),
+      respond = Some(
+        blockingClose(
+          new HangingCloseReader(inner, new CountDownLatch(0), hang, interruptible = true)
+        )
+      ),
+      limiter = Some(lim)
+    )
+    try
+      val s       = streamedOf(okOf(rows(fx, "customer", "format=arrow&limit=3000")))
+      val t0      = System.nanoTime()
+      val drained = s.bytes.compile.drain.attempt.unsafeToFuture()
+      // The interrupt is not held back by the close: the read returns, the stream ends.
+      scala.concurrent.Await.result(drained, 5.seconds).left.toOption.get shouldBe
+        a[java.util.concurrent.TimeoutException]
+      millisSince(t0) should be < 3000L
+      awaitDrained(lim)
+    finally hang.countDown()
+  }
+
   "the executor" should "get the token's restriction without its stmtTimeoutMs, the edge's own wait applying it" in {
     val r  = TokenRestriction.Unrestricted.copy(maxRows = Some(500), stmtTimeoutMs = Some(5000))
     val fx = fixture(restriction = r)
