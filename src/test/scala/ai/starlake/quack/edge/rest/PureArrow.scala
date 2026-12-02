@@ -84,8 +84,8 @@ object PureArrow:
   /** The Arrow body length of one full batch of `batchRows` rows (ids from 0), what
     * [[CappedArrowReader]] counts against its byte cap.
     */
-  def batchBytes(batchRows: Int = 1024): Long =
-    val r = reader(batchRows, batchRows)
+  def batchBytes(batchRows: Int = 1024, dictionary: Boolean = false): Long =
+    val r = reader(batchRows, batchRows, dictionary)
     try
       r.loadNextBatch()
       val batch = new VectorUnloader(r.getVectorSchemaRoot).getRecordBatch
