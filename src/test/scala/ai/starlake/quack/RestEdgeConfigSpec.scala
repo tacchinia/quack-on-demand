@@ -33,6 +33,7 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
     defaults.authWindowSec shouldBe 60
     defaults.authBlockSec shouldBe 300
     defaults.authThrottleMaxEntries shouldBe 100000
+    defaults.maxConcurrentPerUser shouldBe 4
   }
 
   it should "read camelCase overrides through the Main ProductHint" in {
@@ -74,7 +75,8 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
       on.copy(authFailuresPerWindow = 0)  -> "QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW",
       on.copy(authWindowSec = 0)          -> "QOD_DATA_EDGE_AUTH_WINDOW_SEC",
       on.copy(authBlockSec = 0)           -> "QOD_DATA_EDGE_AUTH_BLOCK_SEC",
-      on.copy(authThrottleMaxEntries = 0) -> "QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES"
+      on.copy(authThrottleMaxEntries = 0) -> "QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES",
+      on.copy(maxConcurrentPerUser = 0)   -> "QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER"
     )
     cases.foreach { case (cfg, env) =>
       withClue(env) {
@@ -154,6 +156,24 @@ class RestEdgeConfigSpec extends AnyFlatSpec with Matchers:
     good.trustedProxyCidrs.map(_.toString) shouldBe List("10.0.0.0/8", "fd00::/8")
     // A disabled edge is never checked.
     RestEdgeConfig.validate(defaults.copy(trustedProxies = "nope"), hold) shouldBe Right(())
+  }
+
+  it should "refuse a per-user cap above the edge's in-flight cap" in {
+    val on  = defaults.copy(enabled = true, maxConcurrentRequests = 8)
+    val msg = RestEdgeConfig
+      .validate(on.copy(maxConcurrentPerUser = 9), hold)
+      .left
+      .toOption
+      .getOrElse("")
+    msg should include("QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER (9)")
+    msg should include("QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS (8)")
+    RestEdgeConfig.validate(on.copy(maxConcurrentPerUser = 8), hold) shouldBe Right(())
+    ConfigSource
+      .string("quack-data-edge { maxConcurrentPerUser = 2 }")
+      .withFallback(ConfigSource.default)
+      .at("quack-data-edge")
+      .loadOrThrow[RestEdgeConfig]
+      .maxConcurrentPerUser shouldBe 2
   }
 
   it should "read the throttle keys as camelCase overrides" in {

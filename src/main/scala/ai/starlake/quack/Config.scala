@@ -1886,7 +1886,13 @@ final case class RestEdgeConfig(
       description =
         "Client keys the data edge's failed-authentication throttle tracks (its counters and, separately, its blocks)."
     )
-    authThrottleMaxEntries: Int = 100000
+    authThrottleMaxEntries: Int = 100000,
+    @field @ConfigField(
+      envVar = "QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER",
+      description =
+        "Data edge requests one principal (tenant and user, whatever the number of their tokens) may have in flight at once, each held until the node work it started has ended; past it 429 too_many_requests. At most QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS, which also bounds the slots of the whole edge (503 edge_busy past it)."
+    )
+    maxConcurrentPerUser: Int = 4
 ):
   // `def`s, not vals: ConfigRegistry pairs declared fields with constructor parameters by position.
   /** The parsed `trustedProxies`; empty (trust none) when it does not parse, which boot refuses. */
@@ -1946,6 +1952,12 @@ object RestEdgeConfig:
         atLeast(cfg.authWindowSec, 1, "QOD_DATA_EDGE_AUTH_WINDOW_SEC"),
         atLeast(cfg.authBlockSec, 1, "QOD_DATA_EDGE_AUTH_BLOCK_SEC"),
         atLeast(cfg.authThrottleMaxEntries, 1, "QOD_DATA_EDGE_AUTH_THROTTLE_MAX_ENTRIES"),
+        atLeast(cfg.maxConcurrentPerUser, 1, "QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER"),
+        // A principal's cap above the edge's would never bind: the edge-wide total would.
+        Option.when(cfg.maxConcurrentPerUser > cfg.maxConcurrentRequests)(
+          s"QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER (${cfg.maxConcurrentPerUser}) must be <= " +
+            s"QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS (${cfg.maxConcurrentRequests})"
+        ),
         // A stream's deadline runs from the result's arrival; one shorter than the statement wait
         // would end a stream before a buffered page of the same statement would have timed out.
         Option.when(cfg.maxStreamSec >= 1 && cfg.maxStreamSec < cfg.stmtTimeoutSec)(

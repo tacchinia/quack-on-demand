@@ -2066,7 +2066,10 @@ object Main extends IOApp with LazyLogging:
               findUser = (t, u) => sup.findUserForLogin(t, u)
             ).resolve,
             metrics = restMetrics,
-            throttle = Some(throttle)
+            throttle = Some(throttle),
+            // One in-flight slot per request, held until its node work ends:
+            // maxConcurrentPerUser per principal, maxConcurrentRequests for the edge.
+            limiter = Some(ai.starlake.quack.edge.rest.UserLimiter(restCfgResolved))
           )
           new ai.starlake.quack.edge.rest.RestEdgeRoutes(
             restCfgResolved,

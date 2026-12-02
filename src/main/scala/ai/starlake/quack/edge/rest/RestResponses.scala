@@ -53,12 +53,17 @@ enum RestBody:
 /** What runs when a streamed body is released without ever having been started (the client went
   * away before the head was written): the producer fires it, whoever accounts for the answer
   * registers what it should do. Runs at most once.
+  *
+  * Several parties may register (the metering, anything holding a resource for the body): their
+  * actions compose, in registration order, each run even when an earlier one fails, so a later
+  * registration never silently drops an earlier one.
   */
 final class RestUnstarted:
   private val hook = new java.util.concurrent.atomic.AtomicReference[IO[Unit]](IO.unit)
 
-  /** Registers what a never-started body does when it is released. */
-  def onRelease(action: IO[Unit]): Unit = hook.set(action)
+  /** Adds what a never-started body does when it is released, after what is already registered. */
+  def onRelease(action: IO[Unit]): Unit =
+    hook.updateAndGet(prev => prev.guarantee(action)): Unit
 
   /** Runs the registered action; the producer calls it once, when it releases the body. */
   def fire: IO[Unit] = IO.defer(hook.getAndSet(IO.unit))
