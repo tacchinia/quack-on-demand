@@ -91,3 +91,28 @@ class UserLimiterSpec extends AnyFlatSpec with Matchers:
       withClue(s"seed=$seed round=$round")(l.inFlightTotal shouldBe 0)
     }
   }
+
+  "acquire" should "say which cap refused: the user's own first, then the edge's" in {
+    val l = new UserLimiter(perUser = 2, total = 3)
+    (1 to 2).foreach(_ => l.acquire(alice).isRight shouldBe true)
+    l.acquire(alice) shouldBe Left(UserLimiter.Refusal.PerUser)
+    l.acquire(bob).isRight shouldBe true
+    l.acquire(("acme", "u-carol")) shouldBe Left(UserLimiter.Refusal.Total)
+    // A user at their own cap reads PerUser even when the edge is full too.
+    l.acquire(alice) shouldBe Left(UserLimiter.Refusal.PerUser)
+    l.inFlightTotal shouldBe 3
+  }
+
+  "the in-flight cap" should "take its numbers from the quack-data-edge block" in {
+    val cfg = ai.starlake.quack.RestEdgeConfig(
+      enabled = true,
+      defaultLimit = 10,
+      maxRows = 100,
+      maxResponseBytes = 1L << 20,
+      stmtTimeoutSec = 5,
+      maxConcurrentRequests = 9,
+      maxConcurrentPerUser = 3
+    )
+    val l = UserLimiter(cfg)
+    (l.perUser, l.total) shouldBe (3, 9)
+  }

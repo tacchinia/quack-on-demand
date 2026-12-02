@@ -183,8 +183,10 @@ object RestEdgeHandlers:
   * Messages never carry a parameter value, node text never reaches a body or a WARN line (only the
   * DEBUG level holds it) and every denial of an object is the same 404 as its absence.
   *
-  * An HTTP-layer resource control wraps authentication without touching the pipeline: the
-  * failed-auth throttle ([[AuthThrottle]], keyed by the client key [[RestEdgeRoutes]] resolved).
+  * Two HTTP-layer resource controls wrap that pipeline without touching it: the failed-auth
+  * throttle around authentication ([[AuthThrottle]], keyed by the client key [[RestEdgeRoutes]]
+  * resolved), and one in-flight slot of the principal per request, taken right after authentication
+  * and held until the node work the request started has ended ([[UserLimiter]], [[withSlot]]).
   */
 final class RestEdgeHandlers(
     cfg: RestEdgeConfig,
@@ -217,7 +219,11 @@ final class RestEdgeHandlers(
     /** The failed-auth throttle, the SAME instance [[RestEdgeRoutes]] checks before routing; one of
       * its own when left out.
       */
-    throttle: Option[AuthThrottle] = None
+    throttle: Option[AuthThrottle] = None,
+    /** The per-user in-flight cap; `maxConcurrentPerUser` per principal and `maxConcurrentRequests`
+      * for the edge when left out.
+      */
+    limiter: Option[UserLimiter] = None
 ) extends LazyLogging:
 
   import RestEdgeHandlers.*
@@ -225,6 +231,7 @@ final class RestEdgeHandlers(
 
   // Built from `cfg` when not given: a default parameter cannot refer to another one here.
   private val authThrottle: AuthThrottle = throttle.getOrElse(AuthThrottle(cfg, _ => ()))
+  private val userLimiter: UserLimiter   = limiter.getOrElse(UserLimiter(cfg))
 
   // Probed once, at construction (boot): the host probe forks `mkfifo` and must never run on a
   // request's compute thread.
@@ -241,14 +248,17 @@ final class RestEdgeHandlers(
   private def io[A](a: IO[A]): Step[A]                  = EitherT.liftF(a)
 
   /** The resolved target of one request. `cold`: the pool was suspended, or had no routable node,
-    * when the request arrived, so its statements wait behind a resume.
+    * when the request arrived, so its statements wait behind a resume. `slot`: the request's
+    * in-flight slot ([[withSlot]]), of which every node call takes a share of its own
+    * ([[execute]]).
     */
   private final case class Target(
       caller: ExecCaller,
       td: TenantDb,
       poolKey: PoolKey,
       catalog: String,
-      cold: Boolean
+      cold: Boolean,
+      slot: UserLimiter.Hold
   )
 
   /** An object the caller has seen ([[locate]]): what the data statement reads (`at`, pinned only
@@ -266,80 +276,88 @@ final class RestEdgeHandlers(
 
   def schemas(tenant: String, tenantDb: String, req: RestRequest): Out =
     respond(Route.Schemas, req) {
-      for
-        p   <- authenticate(tenant, req)
-        _   <- lift(segment(tenantDb))
-        q   <- lift(parseQuery(Route.Schemas, req.rawQuery))
-        fmt <- lift(RestFormat.negotiate(q.format, req.accept))
-        t   <- resolveTarget(p, tenant, tenantDb, q.pool)
-        cap = listingCap(t)
-        found <- execute(t, RestSql.listSchemas(t.catalog, cap), hiddenFailure(req.requestId), req)(
-          reading(r => readStrings(r.rows, cap))
-        )
-      yield listing(fmt, List("name"), found._1.map(r => List(Json.fromString(r(0)))), found._2)
+      admitted(tenant, req) { (p, slot) =>
+        for
+          _   <- lift(segment(tenantDb))
+          q   <- lift(parseQuery(Route.Schemas, req.rawQuery))
+          fmt <- lift(RestFormat.negotiate(q.format, req.accept))
+          t   <- resolveTarget(p, slot, tenant, tenantDb, q.pool)
+          cap = listingCap(t)
+          found <- execute(
+            t,
+            RestSql.listSchemas(t.catalog, cap),
+            hiddenFailure(req.requestId),
+            req
+          )(
+            reading(r => readStrings(r.rows, cap))
+          )
+        yield listing(fmt, List("name"), found._1.map(r => List(Json.fromString(r(0)))), found._2)
+      }
     }
 
   def tables(tenant: String, tenantDb: String, schema: String, req: RestRequest): Out =
     respond(Route.Tables, req) {
-      for
-        p   <- authenticate(tenant, req)
-        _   <- lift(segment(tenantDb))
-        sch <- lift(schemaSegment(schema))
-        q   <- lift(parseQuery(Route.Tables, req.rawQuery))
-        fmt <- lift(RestFormat.negotiate(q.format, req.accept))
-        t   <- resolveTarget(p, tenant, tenantDb, q.pool)
-        cap = listingCap(t)
-        sql = RestSql.listTables(t.catalog, sch, cap)
-        found <- execute(t, sql, hiddenFailure(req.requestId), req)(
-          reading(r => readStrings(r.rows, cap))
+      admitted(tenant, req) { (p, slot) =>
+        for
+          _   <- lift(segment(tenantDb))
+          sch <- lift(schemaSegment(schema))
+          q   <- lift(parseQuery(Route.Tables, req.rawQuery))
+          fmt <- lift(RestFormat.negotiate(q.format, req.accept))
+          t   <- resolveTarget(p, slot, tenant, tenantDb, q.pool)
+          cap = listingCap(t)
+          sql = RestSql.listTables(t.catalog, sch, cap)
+          found <- execute(t, sql, hiddenFailure(req.requestId), req)(
+            reading(r => readStrings(r.rows, cap))
+          )
+          // Nothing visible in the schema is indistinguishable from no schema.
+          _ <- if found._1.isEmpty then fail(RestError.NotFound) else lift(Right(()))
+        yield listing(
+          fmt,
+          List("name", "type"),
+          found._1.map(r => List(Json.fromString(r(0)), Json.fromString(objectType(r(1))))),
+          found._2
         )
-        // Nothing visible in the schema is indistinguishable from no schema.
-        _ <- if found._1.isEmpty then fail(RestError.NotFound) else lift(Right(()))
-      yield listing(
-        fmt,
-        List("name", "type"),
-        found._1.map(r => List(Json.fromString(r(0)), Json.fromString(objectType(r(1))))),
-        found._2
-      )
+      }
     }
 
   def table(tenant: String, tenantDb: String, schema: String, name: String, req: RestRequest): Out =
     respond(Route.Table, req) {
-      for
-        p      <- authenticate(tenant, req)
-        _      <- lift(segment(tenantDb))
-        sch    <- lift(schemaSegment(schema))
-        tbl    <- lift(objectSegment(name))
-        q      <- lift(parseQuery(Route.Table, req.rawQuery))
-        fmt    <- lift(RestFormat.negotiate(q.format, req.accept))
-        t      <- resolveTarget(p, tenant, tenantDb, q.pool)
-        before <- io(latestSnapshot(tenant, t.td, req.requestId))
-        loc    <- locate(tenant, t, sch, tbl, q, req)
-        after  <- io(latestSnapshot(tenant, t.td, req.requestId))
-        _      <- if loc.columns.isEmpty then fail(RestError.NotFound) else lift(Right(()))
-        kind   <- io(objectTypeOf(t, sch, tbl, req))
-      yield
-        val snap = shownSnapshot(loc, before, after)
-        val cols =
-          loc.columns.map(c => List(Json.fromString(c.name), Json.fromString(c.kind.sqlType)))
-        val body = fmt match
-          case RestFormat.Json =>
-            Json
-              .obj(
-                "name"    -> Json.fromString(tbl),
-                "type"    -> kind.fold(Json.Null)(Json.fromString),
-                "columns" -> Json.arr(cols.map(c => Json.obj("name" -> c(0), "type" -> c(1)))*)
-              )
-              .noSpaces
-          case RestFormat.Csv => csv(List("name", "type"), cols)
-          // The table detail negotiates JSON or CSV only (RestFormat.Documents).
-          case RestFormat.Arrow | RestFormat.Parquet =>
-            throw new IllegalStateException("a streamed format is not a document format")
-        RestOk(
-          baseHeaders(fmt, pinned(t, q, loc)) ++
-            snap.map(id => Header("X-QoD-Snapshot", id.toString)),
-          BodyBytes.of(body)
-        )
+      admitted(tenant, req) { (p, slot) =>
+        for
+          _      <- lift(segment(tenantDb))
+          sch    <- lift(schemaSegment(schema))
+          tbl    <- lift(objectSegment(name))
+          q      <- lift(parseQuery(Route.Table, req.rawQuery))
+          fmt    <- lift(RestFormat.negotiate(q.format, req.accept))
+          t      <- resolveTarget(p, slot, tenant, tenantDb, q.pool)
+          before <- io(latestSnapshot(tenant, t.td, req.requestId))
+          loc    <- locate(tenant, t, sch, tbl, q, req)
+          after  <- io(latestSnapshot(tenant, t.td, req.requestId))
+          _      <- if loc.columns.isEmpty then fail(RestError.NotFound) else lift(Right(()))
+          kind   <- io(objectTypeOf(t, sch, tbl, req))
+        yield
+          val snap = shownSnapshot(loc, before, after)
+          val cols =
+            loc.columns.map(c => List(Json.fromString(c.name), Json.fromString(c.kind.sqlType)))
+          val body = fmt match
+            case RestFormat.Json =>
+              Json
+                .obj(
+                  "name"    -> Json.fromString(tbl),
+                  "type"    -> kind.fold(Json.Null)(Json.fromString),
+                  "columns" -> Json.arr(cols.map(c => Json.obj("name" -> c(0), "type" -> c(1)))*)
+                )
+                .noSpaces
+            case RestFormat.Csv => csv(List("name", "type"), cols)
+            // The table detail negotiates JSON or CSV only (RestFormat.Documents).
+            case RestFormat.Arrow | RestFormat.Parquet =>
+              throw new IllegalStateException("a streamed format is not a document format")
+          RestOk(
+            baseHeaders(fmt, pinned(t, q, loc)) ++
+              snap.map(id => Header("X-QoD-Snapshot", id.toString)),
+            BodyBytes.of(body)
+          )
+      }
     }
 
   def rows(tenant: String, tenantDb: String, schema: String, name: String, req: RestRequest): Out =
@@ -348,84 +366,85 @@ final class RestEdgeHandlers(
     // only other owner of the body, so it is released here at once instead of by the watchdog.
     val orphaned = new AtomicReference[IO[Unit]](IO.unit)
     respond(Route.Rows, req) {
-      for
-        p   <- authenticate(tenant, req)
-        _   <- lift(segment(tenantDb))
-        sch <- lift(schemaSegment(schema))
-        tbl <- lift(objectSegment(name))
-        q   <- lift(parseQuery(Route.Rows, req.rawQuery))
-        f   <- lift(RestFormat.negotiate(q.format, req.accept, rowFormats))
-        t   <- resolveTarget(p, tenant, tenantDb, q.pool)
-        loc <- locate(tenant, t, sch, tbl, q, req)
-        rq  <- lift(RestResolver.resolve(q, loc.columns))
-        // min(limit ?: defaultLimit, maxRows, token maxRows); the statement fetches one more.
-        limit = t.caller.effectiveMaxRows(cfg.maxRows, q.limit.getOrElse(cfg.defaultLimit))
-        // Same node as the probe: a soft pin, a vanished node falls back as usual.
-        pinnedCaller = t.caller.copy(preferredNode = Some(loc.node))
-        sql          = RestSql.render(loc.at, rq, limit)
-        // A streamed page reserves the same worst case as a buffered one: its body holds at most
-        // twice the response byte cap (CappedArrowReader), for as long as it is being written.
-        room <- io(pageBudget.reserve(req.requestId, timeoutFor(t.caller)))
-        _    <-
-          if room then lift(Right(()))
-          else
-            EitherT.left(
-              IO(metrics.rejection(RestEdgeInstruments.Rejection.EdgeBusy)).as(RestError.Busy)
-            )
-        page <- holdingPage(req.requestId) {
-          for
-            before <- io(latestSnapshot(tenant, t.td, req.requestId))
-            // One bound for the statement, its rows' delivery included: the wait for the result
-            // and the encoding of the page share it. A streamed body has its own, maxStreamSec.
-            deadline <- io(IO(Deadline.now + timeoutFor(t.caller)))
-            // A Parquet body's slot is taken before the data statement, never across the probe or
-            // a resume: a request over the cap costs the node nothing.
-            out <- holding(
-              if f == RestFormat.Parquet then Some(parquetLimiter) else None,
-              p,
-              RestEdgeInstruments.Rejection.ParquetCap
-            ) { pq =>
-              execute(
-                t.copy(caller = pinnedCaller),
-                sql,
-                dataFailure(req.requestId, filtered = rq.filters.nonEmpty),
-                req
-              ) { qr =>
-                if f.streamed then
-                  streamRows(f, qr, limit, req, timeoutFor(t.caller), pq, orphaned)
-                    .map(_.map(Right(_)))
-                else encoding(req.requestId, f, limit, deadline)(qr).map(_.map(Left(_)))
+      admitted(tenant, req) { (p, slot) =>
+        for
+          _   <- lift(segment(tenantDb))
+          sch <- lift(schemaSegment(schema))
+          tbl <- lift(objectSegment(name))
+          q   <- lift(parseQuery(Route.Rows, req.rawQuery))
+          f   <- lift(RestFormat.negotiate(q.format, req.accept, rowFormats))
+          t   <- resolveTarget(p, slot, tenant, tenantDb, q.pool)
+          loc <- locate(tenant, t, sch, tbl, q, req)
+          rq  <- lift(RestResolver.resolve(q, loc.columns))
+          // min(limit ?: defaultLimit, maxRows, token maxRows); the statement fetches one more.
+          limit = t.caller.effectiveMaxRows(cfg.maxRows, q.limit.getOrElse(cfg.defaultLimit))
+          // Same node as the probe: a soft pin, a vanished node falls back as usual.
+          pinnedCaller = t.caller.copy(preferredNode = Some(loc.node))
+          sql          = RestSql.render(loc.at, rq, limit)
+          // A streamed page reserves the same worst case as a buffered one: its body holds at most
+          // twice the response byte cap (CappedArrowReader), for as long as it is being written.
+          room <- io(pageBudget.reserve(req.requestId, timeoutFor(t.caller)))
+          _    <-
+            if room then lift(Right(()))
+            else
+              EitherT.left(
+                IO(metrics.rejection(RestEdgeInstruments.Rejection.EdgeBusy)).as(RestError.Busy)
+              )
+          page <- holdingPage(req.requestId) {
+            for
+              before <- io(latestSnapshot(tenant, t.td, req.requestId))
+              // One bound for the statement, its rows' delivery included: the wait for the result
+              // and the encoding of the page share it. A streamed body has its own, maxStreamSec.
+              deadline <- io(IO(Deadline.now + timeoutFor(t.caller)))
+              // A Parquet body's slot is taken before the data statement, never across the probe or
+              // a resume: a request over the cap costs the node nothing.
+              out <- holding(
+                if f == RestFormat.Parquet then Some(parquetLimiter) else None,
+                p,
+                RestEdgeInstruments.Rejection.ParquetCap
+              ) { pq =>
+                execute(
+                  t.copy(caller = pinnedCaller),
+                  sql,
+                  dataFailure(req.requestId, filtered = rq.filters.nonEmpty),
+                  req
+                ) { qr =>
+                  if f.streamed then
+                    streamRows(f, qr, limit, req, timeoutFor(t.caller), pq, orphaned)
+                      .map(_.map(Right(_)))
+                  else encoding(req.requestId, f, limit, deadline)(qr).map(_.map(Left(_)))
+                }
               }
-            }
-            held = out.fold(_.bytes.capacity.toLong, _ => 2L * cfg.maxResponseBytes)
-            _     <- io(pageBudget.settle(req.requestId, held))
-            after <- io(latestSnapshot(tenant, t.td, req.requestId))
-          yield (out, shownSnapshot(loc, before, after))
-        }
-        (out, sn) = page
-      yield
-        // Truncated when the byte cap, or a server or token row cap (not the client's own limit),
-        // cut the page.
-        def paging(rows: Long, more: Boolean, cut: Boolean): List[Header] =
-          val range = if rows == 0 then "*/*" else s"${q.offset}-${q.offset.toLong + rows - 1}/*"
-          val truncated = cut || (more && q.limit.forall(_ > limit))
-          Header("Content-Range", range) ::
-            Option.when(truncated)(Header("X-QoD-Truncated", "true")).toList
-        val head = baseHeaders(f, pinned(t, q, loc)) ++
-          sn.map(id => Header("X-QoD-Snapshot", id.toString))
-        out match
-          case Left(enc) => RestOk(head ++ paging(enc.rows.toLong, enc.more, enc.cut), enc.bytes)
-          case Right((bytes, w, unstarted)) =>
-            // The row count is only known once the last batch is out, so the paging headers are
-            // trailers, announced here. Many clients and proxies drop trailers: the effective row
-            // limit goes up front instead, and a page holding that many rows may continue.
-            RestOk(
-              head ++ List(
-                Header("X-QoD-Limit", limit.toString),
-                Header("Trailer", "Content-Range, X-QoD-Truncated")
-              ),
-              RestBody.Streamed(bytes, IO(paging(w.rows, w.more, w.cut)), unstarted)
-            )
+              held = out.fold(_.bytes.capacity.toLong, _ => 2L * cfg.maxResponseBytes)
+              _     <- io(pageBudget.settle(req.requestId, held))
+              after <- io(latestSnapshot(tenant, t.td, req.requestId))
+            yield (out, shownSnapshot(loc, before, after))
+          }
+          (out, sn) = page
+        yield
+          // Truncated when the byte cap, or a server or token row cap (not the client's own limit),
+          // cut the page.
+          def paging(rows: Long, more: Boolean, cut: Boolean): List[Header] =
+            val range = if rows == 0 then "*/*" else s"${q.offset}-${q.offset.toLong + rows - 1}/*"
+            val truncated = cut || (more && q.limit.forall(_ > limit))
+            Header("Content-Range", range) ::
+              Option.when(truncated)(Header("X-QoD-Truncated", "true")).toList
+          val head = baseHeaders(f, pinned(t, q, loc)) ++
+            sn.map(id => Header("X-QoD-Snapshot", id.toString))
+          out match
+            case Left(enc) => RestOk(head ++ paging(enc.rows.toLong, enc.more, enc.cut), enc.bytes)
+            case Right((bytes, w, unstarted)) =>
+              // The row count is only known once the last batch is out, so the paging headers are
+              // trailers, announced here. Many clients and proxies drop trailers: the effective row
+              // limit goes up front instead, and a page holding that many rows may continue.
+              RestOk(
+                head ++ List(
+                  Header("X-QoD-Limit", limit.toString),
+                  Header("Trailer", "Content-Range, X-QoD-Truncated")
+                ),
+                RestBody.Streamed(bytes, IO(paging(w.rows, w.more, w.cut)), unstarted)
+              )
+      }
     }.onCancel(IO.defer(orphaned.get))
 
   // ---- step 2: authentication ----------------------------------------------------------------
@@ -468,17 +487,45 @@ final class RestEdgeHandlers(
         else e
       )
 
+  /** Authenticates the request, then runs `body` under the principal's in-flight slot
+    * ([[withSlot]]): every route's first two steps.
+    */
+  private def admitted[A](tenant: String, req: RestRequest)(
+      body: (RestPrincipal, UserLimiter.Hold) => Step[A]
+  ): Step[A] =
+    authenticate(tenant, req).flatMap(p => withSlot(p)(slot => body(p, slot)))
+
+  /** Runs `body` under one in-flight slot of the principal ([[userLimiter]]), taken right after
+    * authentication, before the target, a catalog lookup or a node call, so a request over the cap
+    * costs nothing. A principal at `maxConcurrentPerUser` gets `429 too_many_requests` (a rejection
+    * `user_cap`); an edge whose slots are all held, `maxConcurrentRequests` of them, gets `503
+    * edge_busy` (a rejection `edge_busy`), the in-flight cap's own answer: the edge is full, not
+    * the caller over a limit of theirs.
+    *
+    * The slot is shared by everything the request runs (probe, listing, data statement), and
+    * reference-counted: each node call holds a share of its own until the node work is over
+    * ([[execute]]), so a request that answered 504, or whose client went away, still holds its slot
+    * while its statement runs on, and a streamed body holds it until the body ends.
+    */
+  private def withSlot[A](p: RestPrincipal)(body: UserLimiter.Hold => Step[A]): Step[A] =
+    holding(Some(userLimiter), p, RestEdgeInstruments.Rejection.UserCap, Some(RestError.Busy))(
+      body
+    )
+
   /** Runs `body` under one slot of `limiter` for the principal, `(tenant, userId)` (for a PAT its
-    * OWNER, never the token itself, so minting more tokens buys no extra slots); 429 when a cap is
-    * reached. The request's own share of the slot is released when `body` ends, however it ends:
-    * the slot is taken and its release registered with no cancellation point in between. Whoever
-    * keeps the slot past `body` (a streamed body) retains a share of its own. With no limiter,
-    * under a hold of nothing. A refusal is counted as a rejection for `reason`.
+    * OWNER, never the token itself, so minting more tokens buys no extra slots); 429 when the
+    * principal's cap is reached, and when the limiter's total is, `whenFull` if given (counted as
+    * an `edge_busy` rejection), else that same 429. The request's own share of the slot is released
+    * when `body` ends, however it ends: the slot is taken and its release registered with no
+    * cancellation point in between. Whoever keeps the slot past `body` (a node call, a streamed
+    * body) retains a share of its own. With no limiter, under a hold of nothing. A principal's
+    * refusal is counted as a rejection for `reason`.
     */
   private def holding[A](
       limiter: Option[UserLimiter],
       p: RestPrincipal,
-      reason: RestEdgeInstruments.Rejection
+      reason: RestEdgeInstruments.Rejection,
+      whenFull: Option[RestError] = None
   )(
       body: UserLimiter.Hold => Step[A]
   ): Step[A] =
@@ -487,10 +534,13 @@ final class RestEdgeHandlers(
       case Some(l) =>
         EitherT(
           IO.uncancelable { poll =>
-            IO(l.tryAcquire(userKey(p))).flatMap {
-              case None =>
+            IO(l.acquire(userKey(p))).flatMap {
+              case Right(slot) => poll(body(slot).value).guarantee(IO(slot.release()))
+              case Left(UserLimiter.Refusal.Total) if whenFull.isDefined =>
+                IO(metrics.rejection(RestEdgeInstruments.Rejection.EdgeBusy))
+                  .as(Left(whenFull.get))
+              case Left(_) =>
                 IO(metrics.rejection(reason)).as(Left(RestError.TooManyRequests))
-              case Some(slot) => poll(body(slot).value).guarantee(IO(slot.release()))
             }
           }
         )
@@ -546,6 +596,7 @@ final class RestEdgeHandlers(
     */
   private def resolveTarget(
       p: RestPrincipal,
+      slot: UserLimiter.Hold,
       tenant: String,
       tenantDb: String,
       pool: Option[String]
@@ -565,7 +616,7 @@ final class RestEdgeHandlers(
         .sessionPath(state)
         .map(_.catalog)
         .toRight(RestError.NotFound)
-    yield Target(caller, td, key, catalog, state.suspended || !routable(key)))
+    yield Target(caller, td, key, catalog, state.suspended || !routable(key), slot))
 
   /** Whether the pool has a node the router may pick right now (the router's own resume test). */
   private def routable(key: PoolKey): Boolean =
@@ -782,6 +833,16 @@ final class RestEdgeHandlers(
     * before `use` ran (at the boundary of the wait), or while `use` runs, or a `use` that raises,
     * has the result closed here. Its close is idempotent, so a `use` that already closed it is not
     * harmed.
+    *
+    * The call holds its own share of the request's in-flight slot (`t.slot`), retained right before
+    * the call starts (the bounded wait's `beforeStart`, so no cancelled caller can leave it held)
+    * and released only when the node work is over: when the executor fails or raises, or when its
+    * result is closed, by `use`, by the hand-off above or, after a timeout or a disconnect, by the
+    * bounded wait's late close. An early HTTP answer (504, 503, a cancelled request) never frees
+    * it. That is why the executor is handed the caller WITHOUT the token's `stmtTimeoutMs`: the
+    * routed executor would bound the call itself and answer a failure while the node still runs,
+    * which would free the share early. The token's bound is this wait's ([[timeoutFor]]), and the
+    * caller is otherwise the token's own.
     */
   private def execute[A](
       t: Target,
@@ -790,10 +851,19 @@ final class RestEdgeHandlers(
       req: RestRequest,
       via: CatalogPreviewHandlers.PreviewExecutor = executor
   )(use: QueryResult => IO[Either[RestError, A]]): Step[A] =
+    val node                  = new AtomicReference(UserLimiter.Hold.Released)
+    def releaseNode: IO[Unit] = IO(node.get.release())
+    val unbounded             =
+      t.caller.copy(restriction = t.caller.restriction.copy(stmtTimeoutMs = None))
     val run: IO[Either[RestError, QueryResult]] =
-      IO.defer(via(t.caller, t.poolKey, sql))
+      IO.defer(via(unbounded, t.poolKey, sql))
+        .guaranteeCase {
+          case Outcome.Succeeded(out) =>
+            out.flatMap(r => if r.isRight then IO.unit else releaseNode)
+          case _ => releaseNode
+        }
         .map {
-          case Right(qr) => Right(closingOnce(qr))
+          case Right(qr) => Right(releasingOnClose(qr, node.get))
           case Left(f)   => Left(onFailure(f))
         }
         .handleError { e =>
@@ -809,7 +879,8 @@ final class RestEdgeHandlers(
       timeoutFor(t.caller),
       onTimeout,
       _.close(),
-      qr => IO(delivered.set(Some(qr)))
+      qr => IO(delivered.set(Some(qr))),
+      beforeStart = IO(node.set(t.slot.retain()))
     )
     EitherT(IO.uncancelable { poll =>
       poll(waited)
@@ -859,10 +930,17 @@ final class RestEdgeHandlers(
       case _ => pageBudget.release(rid)
     })
 
-  /** `qr`, whose close runs at most once. */
-  private def closingOnce(qr: QueryResult): QueryResult =
+  /** `qr`, whose close runs at most once and also releases `node` (the node call's share of the
+    * in-flight slot), even when closing the result throws.
+    */
+  private def releasingOnClose(qr: QueryResult, node: UserLimiter.Hold): QueryResult =
     val closed = new AtomicBoolean(false)
-    qr.copy(close = () => if closed.compareAndSet(false, true) then qr.close())
+    qr.copy(close =
+      () =>
+        if closed.compareAndSet(false, true) then
+          try qr.close()
+          finally node.release()
+    )
 
   private def timeoutFor(caller: ExecCaller): FiniteDuration =
     val base = stmtTimeout.getOrElse(cfg.stmtTimeoutSec.seconds)
@@ -886,7 +964,8 @@ final class RestEdgeHandlers(
     * request cancelled during it, or the deadline, ends it at once, closing `qr` (its usual close)
     * so the blocked read returns, and the encoder, the result and the Parquet slot are released.
     * From then on the stream owns them: its finalizer closes the encoder and then the result, once,
-    * and frees the slot.
+    * which also releases the node call's share of the request's in-flight slot, and frees the
+    * Parquet slot. A streamed body therefore holds the principal's in-flight slot until it ends.
     *
     * The stream fails, and Ember then aborts the connection instead of ending the chunked body
     * cleanly, when a batch after the first byte fails, when the response byte cap is reached with
@@ -1032,7 +1111,7 @@ final class RestEdgeHandlers(
 
   /** Reads a result under ONE finalizer that closes it (which also deregisters the statement from
     * the kill registry), on success, error and cancellation alike; the close is idempotent
-    * ([[closingOnce]]).
+    * ([[releasingOnClose]]).
     */
   private def consume[A](qr: QueryResult)(f: QueryResult => A): IO[A] =
     IO.blocking(f(qr)).guarantee(IO.blocking(qr.close()))
@@ -1068,7 +1147,8 @@ final class RestEdgeHandlers(
   private def common(rid: String, f: RouterFailure): RestError = f match
     // The router's hibernation hold expired, the same test MCP applies.
     case RouterFailure.Unavailable(r) if r.contains("resuming") => RestError.PoolResuming
-    // routedExecutor's own bound on the token's stmtTimeoutMs (RoutedExecution).
+    // routedExecutor's own bound on the token's stmtTimeoutMs (RoutedExecution); the edge hands it
+    // no such bound ([[execute]]), so this is only a defence.
     case RouterFailure.Unavailable(r) if r.startsWith("statement exceeded") =>
       RestError.StatementTimeout
     case RouterFailure.Unavailable(r) =>

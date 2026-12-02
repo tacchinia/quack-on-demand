@@ -791,3 +791,14 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
     now.set(300_000L)
     run(from(request(RowsPath), "203.0.113.9"), routes)._1.status.code shouldBe 200
   }
+
+  "RestUnstarted" should "run every registered action, in order, at most once" in {
+    val ran = scala.collection.mutable.ListBuffer.empty[String]
+    val u   = new RestUnstarted
+    u.onRelease(IO(ran += "metering").void)
+    u.onRelease(IO.raiseError(new IllegalStateException("boom")))
+    u.onRelease(IO(ran += "slot").void)
+    u.fire.attempt.unsafeRunSync().isLeft shouldBe true
+    u.fire.unsafeRunSync()
+    ran.toList shouldBe List("metering", "slot")
+  }

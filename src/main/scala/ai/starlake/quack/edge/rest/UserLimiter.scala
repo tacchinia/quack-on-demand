@@ -4,13 +4,17 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.collection.mutable
 
 /** A per-principal cap of the REST data edge: an HTTP-layer resource control bounding what one
-  * authenticated principal can hold at once. The edge's Parquet bodies use one (one per principal,
-  * `QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET` for the whole edge), since each runs an in-process DuckDB
-  * of its own.
+  * authenticated principal can hold at once, outside the policy pipeline. The edge has two:
+  *   - the in-flight cap ([[UserLimiter.apply]]): one slot per request, `maxConcurrentPerUser` per
+  *     principal and `maxConcurrentRequests` for the edge. The edge's time cap is a bounded wait,
+  *     not a cancellation, so without it one valid token could keep any number of statements
+  *     running on the nodes at once;
+  *   - the Parquet bodies: one per principal, `QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET` for the whole
+  *     edge, since each runs an in-process DuckDB of its own.
   *
   * A slot is keyed by `(tenant, userId)` of the request's principal (a PAT's OWNER, never the PAT;
   * a JWT's user), so minting more tokens buys no extra slots. At most `perUser` slots per user and
-  * `total` for the whole edge; the handler answers 429 past either.
+  * `total` for the whole edge; [[acquire]] says which one refused.
   *
   * A slot may be shared by several holders (a request and the node work it started). The slot is
   * reference-counted: the request holds it, every node call it starts [[UserLimiter.Hold.retain]]s
@@ -26,15 +30,22 @@ final class UserLimiter(val perUser: Int, val total: Int):
   private val perKey = mutable.HashMap.empty[(String, String), Int]
   private var all    = 0
 
-  /** A slot for `user` (`(tenant, userId)`), or None when a cap is reached. */
-  def tryAcquire(user: (String, String)): Option[UserLimiter.Hold] = synchronized {
-    val mine = perKey.getOrElse(user, 0)
-    Option.when(mine < perUser && all < total) {
-      perKey.update(user, mine + 1)
-      all += 1
-      new Slot(user).firstHold
+  /** A slot for `user` (`(tenant, userId)`), or which cap refused it: the user's own first, as a
+    * user at their cap is refused whatever the edge holds.
+    */
+  def acquire(user: (String, String)): Either[UserLimiter.Refusal, UserLimiter.Hold] =
+    synchronized {
+      val mine = perKey.getOrElse(user, 0)
+      if mine >= perUser then Left(UserLimiter.Refusal.PerUser)
+      else if all >= total then Left(UserLimiter.Refusal.Total)
+      else
+        perKey.update(user, mine + 1)
+        all += 1
+        Right(new Slot(user).firstHold)
     }
-  }
+
+  /** A slot for `user` (`(tenant, userId)`), or None when a cap is reached. */
+  def tryAcquire(user: (String, String)): Option[UserLimiter.Hold] = acquire(user).toOption
 
   /** Slots `user` holds right now. */
   def inFlight(user: (String, String)): Int = synchronized(perKey.getOrElse(user, 0))
@@ -67,6 +78,22 @@ final class UserLimiter(val perUser: Int, val total: Int):
         if released.compareAndSet(false, true) && holders.decrementAndGet() == 0 then free(user)
 
 object UserLimiter:
+
+  /** The in-flight cap the `quack-data-edge` block configures: `maxConcurrentPerUser` per
+    * principal, and as many slots for the edge as it answers requests at once
+    * (`maxConcurrentRequests`). A slot outlives its request's permit (a statement still running
+    * after a 504, a streamed body), so the edge-wide total binds on its own.
+    */
+  def apply(cfg: ai.starlake.quack.RestEdgeConfig): UserLimiter =
+    new UserLimiter(perUser = cfg.maxConcurrentPerUser, total = cfg.maxConcurrentRequests)
+
+  /** Which cap refused a slot. */
+  enum Refusal:
+    /** The principal holds `perUser` slots already. */
+    case PerUser
+
+    /** The edge holds `total` slots already. */
+    case Total
 
   /** A share of one slot. [[release]] is idempotent; [[retain]] hands out another share that the
     * slot waits for too.

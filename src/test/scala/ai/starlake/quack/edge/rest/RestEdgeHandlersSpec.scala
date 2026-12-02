@@ -253,8 +253,15 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
         closes
       )
 
-  final class Fixture(val handlers: RestEdgeHandlers, val calls: ListBuffer[Call]):
+  final class Fixture(
+      val handlers: RestEdgeHandlers,
+      val calls: ListBuffer[Call],
+      val limiter: UserLimiter
+  ):
     val closes = new AtomicInteger()
+
+    /** DuckLake catalog lookups (snapshot and view resolution) made so far. */
+    val catalogs = new AtomicInteger()
 
     /** How many times the PAT store was asked. */
     val patLookups = new AtomicInteger()
@@ -279,7 +286,8 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
       oidc: Map[(String, String), RestPrincipal] = Map.empty,
       parquet: Boolean = true,
       metrics: RestEdgeInstruments = RestEdgeInstruments.noop,
-      throttle: Option[AuthThrottle] = None
+      throttle: Option[AuthThrottle] = None,
+      limiter: Option[UserLimiter] = None
   ): Fixture =
     val calls                           = ListBuffer.empty[Call]
     val pats: Map[String, PatPrincipal] = Map(
@@ -290,7 +298,8 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
         .copy(user = RbacUser("u-pat-1", Some("acme"), "alice", "user")),
       CarolToken -> principal(Some("acme"), restriction, "pat-carol")
     )
-    var fx: Fixture                                                         = null
+    val lim         = limiter.getOrElse(UserLimiter(cfg))
+    var fx: Fixture = null
     def executor(recorded: Boolean): CatalogPreviewHandlers.PreviewExecutor =
       (caller, key, sql) =>
         IO(calls.synchronized(calls += Call(caller, key, sql, recorded))) *>
@@ -302,16 +311,18 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
         t => { fx.patLookups.incrementAndGet(); pats.get(t) },
         executor(recorded = true),
         executor(recorded = false),
-        (_, _) => catalog,
+        (_, _) => { fx.catalogs.incrementAndGet(); catalog },
         tags,
         stmtTimeout = stmtTimeout,
         pageBudget = pageBudget,
         resolveOidc = (t, jwt) => oidc.get((t, jwt)),
         parquetAvailable = parquet,
         metrics = metrics,
-        throttle = throttle
+        throttle = throttle,
+        limiter = Some(lim)
       ),
-      calls
+      calls,
+      lim
     )
     fx
 
@@ -2179,4 +2190,210 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     errOf(
       fx.handlers.schemas("acme", "acme_lake", req(client = "c9")).unsafeRunSync()
     )._3.error shouldBe "too_many_auth_failures"
+  }
+
+  // ---- the per-user in-flight cap ---------------------------------------------------------------
+
+  /** A responder whose every call waits on `gate`; `arrived` counts the calls that reached it. */
+  private def gated(gate: CountDownLatch, arrived: AtomicInteger): AtomicInteger => Responder =
+    closes =>
+      sql =>
+        IO(arrived.incrementAndGet()) *> IO.blocking(gate.await(10, TimeUnit.SECONDS)) *>
+          defaultResponder(closes, 1)(sql)
+
+  private def awaitCount(n: AtomicInteger, target: Int): Unit =
+    val deadline = System.nanoTime() + 5.seconds.toNanos
+    while n.get < target && System.nanoTime() < deadline do Thread.sleep(5)
+    n.get shouldBe target
+
+  private def awaitDrained(lim: UserLimiter): Unit =
+    val deadline = System.nanoTime() + 5.seconds.toNanos
+    while lim.inFlightTotal > 0 && System.nanoTime() < deadline do Thread.sleep(5)
+    Thread.sleep(100)
+    lim.inFlightTotal shouldBe 0
+
+  /** Freed exactly once: the owner's cap of one slot is still exactly one slot. */
+  private def assertOneSlotLeft(lim: UserLimiter): Unit =
+    lim.tryAcquire(("acme", "u-pat-1")) should not be empty
+    lim.tryAcquire(("acme", "u-pat-1")) shouldBe None
+
+  "the per-user cap" should "admit maxConcurrentPerUser parallel requests and answer the next 429" in {
+    val reg     = new io.micrometer.core.instrument.simple.SimpleMeterRegistry
+    val gate    = new CountDownLatch(1)
+    val arrived = new AtomicInteger()
+    val fx      =
+      fixture(respond = Some(gated(gate, arrived)), metrics = new RestEdgeInstruments(reg))
+    fx.limiter.perUser shouldBe 4
+    val fibers = (1 to 4).map(_ => IO(rows(fx, "customer")).start.unsafeRunSync())
+    awaitCount(arrived, 4)
+    val fifth = errOf(rows(fx, "customer"))
+    (fifth._1, fifth._3.error) shouldBe (StatusCode.TooManyRequests, "too_many_requests")
+    header(fifth._2, "Retry-After") shouldBe Some("1")
+    arrived.get shouldBe 4 // the refused request never reached the executor
+    reg.counter("qod_data_edge_rejections_total", "reason", "user_cap").count() shouldBe 1.0
+    gate.countDown()
+    fibers.map(_.joinWithNever.unsafeRunSync()).foreach(okOf)
+    awaitDrained(fx.limiter)
+  }
+
+  it should "share one budget across every PAT of the same owner, not across owners" in {
+    val gate    = new CountDownLatch(1)
+    val arrived = new AtomicInteger()
+    val fx      = fixture(
+      respond = Some(gated(gate, arrived)),
+      limiter = Some(new UserLimiter(perUser = 1, total = 64))
+    )
+    val first = IO(rowsAs(fx, Token, "c1")).start.unsafeRunSync()
+    awaitCount(arrived, 1)
+    errOf(rowsAs(fx, Token2, "c1"))._3.error shouldBe "too_many_requests"
+    val carol = IO(rowsAs(fx, CarolToken, "c1")).start.unsafeRunSync()
+    awaitCount(arrived, 2)
+    gate.countDown()
+    okOf(first.joinWithNever.unsafeRunSync())
+    carol.joinWithNever.unsafeRunSync()
+    awaitDrained(fx.limiter)
+  }
+
+  it should "answer 503 edge_busy when the edge's slots are all held, whoever asks" in {
+    val reg     = new io.micrometer.core.instrument.simple.SimpleMeterRegistry
+    val gate    = new CountDownLatch(1)
+    val arrived = new AtomicInteger()
+    val fx      = fixture(
+      respond = Some(gated(gate, arrived)),
+      limiter = Some(new UserLimiter(perUser = 4, total = 1)),
+      metrics = new RestEdgeInstruments(reg)
+    )
+    val first = IO(rowsAs(fx, Token, "c1")).start.unsafeRunSync()
+    awaitCount(arrived, 1)
+    val full = errOf(rowsAs(fx, CarolToken, "c2"))
+    (full._1, full._3.error) shouldBe (StatusCode.ServiceUnavailable, "edge_busy")
+    header(full._2, "Retry-After") shouldBe Some(RestResponses.RetryAfterSec.toString)
+    reg.counter("qod_data_edge_rejections_total", "reason", "edge_busy").count() shouldBe 1.0
+    reg.find("qod_data_edge_rejections_total").tags("reason", "user_cap").counter() shouldBe null
+    gate.countDown()
+    okOf(first.joinWithNever.unsafeRunSync())
+  }
+
+  it should "refuse a request over the cap before any catalog lookup or target resolution" in {
+    val gate    = new CountDownLatch(1)
+    val arrived = new AtomicInteger()
+    val fx      = fixture(
+      respond = Some(gated(gate, arrived)),
+      limiter = Some(new UserLimiter(perUser = 1, total = 64))
+    )
+    val first = IO(rows(fx, "customer")).start.unsafeRunSync()
+    awaitCount(arrived, 1)
+    val (catalogs, calls) = (fx.catalogs.get, fx.calls.size)
+    errOf(rows(fx, "customer"))._3.error shouldBe "too_many_requests"
+    val detail = fx.handlers.table("acme", "acme_lake", "main", "customer", req()).unsafeRunSync()
+    errOf(detail)._3.error shouldBe "too_many_requests"
+    // Even a database that does not exist: the slot comes before the target.
+    errOf(rows(fx, "customer", db = "acme_nope"))._3.error shouldBe "too_many_requests"
+    errOf(fx.handlers.schemas("acme", "acme_lake", req()).unsafeRunSync())._3.error shouldBe
+      "too_many_requests"
+    fx.catalogs.get shouldBe catalogs
+    fx.calls.size shouldBe calls
+    gate.countDown()
+    okOf(first.joinWithNever.unsafeRunSync())
+  }
+
+  it should "hold the slot past a 504 until the node call completes, then free it exactly once" in {
+    val gate    = new CountDownLatch(1)
+    val arrived = new AtomicInteger()
+    val lim     = new UserLimiter(perUser = 1, total = 64)
+    val fx      = fixture(
+      respond = Some(gated(gate, arrived)),
+      stmtTimeout = Some(200.millis),
+      limiter = Some(lim)
+    )
+    errOf(rows(fx, "customer"))._1 shouldBe StatusCode.GatewayTimeout
+    lim.inFlight(("acme", "u-pat-1")) shouldBe 1
+    errOf(rows(fx, "customer"))._3.error shouldBe "too_many_requests"
+    gate.countDown()
+    awaitDrained(lim)
+    fx.closes.get shouldBe 1 // the late probe result was closed, and only once
+    assertOneSlotLeft(lim)
+  }
+
+  it should "free the slot exactly once when the client disconnects while the node call runs" in {
+    val gate    = new CountDownLatch(1)
+    val arrived = new AtomicInteger()
+    val lim     = new UserLimiter(perUser = 1, total = 64)
+    val fx      = fixture(respond = Some(gated(gate, arrived)), limiter = Some(lim))
+    val fiber   =
+      fx.handlers.rows("acme", "acme_lake", "main", "customer", req()).start.unsafeRunSync()
+    awaitCount(arrived, 1)
+    fiber.cancel.unsafeRunSync()
+    lim.inFlightTotal shouldBe 1 // the node is still working
+    gate.countDown()
+    awaitDrained(lim)
+    fx.closes.get shouldBe 1
+    assertOneSlotLeft(lim)
+  }
+
+  it should "free the slot exactly once when the client disconnects mid-read" in {
+    val reading                            = new CountDownLatch(1)
+    val gate                               = new CountDownLatch(1)
+    val lim                                = new UserLimiter(perUser = 1, total = 64)
+    val stream: AtomicInteger => Responder = closes =>
+      sql =>
+        if sql.endsWith("LIMIT 0") then defaultResponder(closes, 1)(sql)
+        else
+          IO {
+            val inner  = TestArrow.readerFor("SELECT range::INTEGER AS c_id FROM range(3)")
+            val reader = new GatedReader(inner, reading, gate)
+            Right(
+              QueryResult(
+                reader,
+                () => { closes.incrementAndGet(); reader.close() },
+                "n-data",
+                1L
+              )
+            )
+          }
+    val fx    = fixture(respond = Some(stream), limiter = Some(lim))
+    val fiber =
+      fx.handlers.rows("acme", "acme_lake", "main", "customer", req()).start.unsafeRunSync()
+    reading.await(5, TimeUnit.SECONDS) shouldBe true
+    // The disconnect: cancelling waits for the blocking read, then the finalizer runs.
+    val cancel = fiber.cancel.start.unsafeRunSync()
+    Thread.sleep(50)
+    lim.inFlightTotal shouldBe 1
+    gate.countDown()
+    cancel.joinWithNever.unsafeRunSync()
+    awaitDrained(lim)
+    fx.closes.get shouldBe 2 // probe and data, each exactly once
+    assertOneSlotLeft(lim)
+  }
+
+  it should "be held by a streamed body until the body ends" in {
+    val lim = new UserLimiter(perUser = 1, total = 64)
+    val fx  = fixture(limiter = Some(lim))
+    val ok  = okOf(rows(fx, "customer", "format=arrow"))
+    // The handler answered; the body, which owns the data result, still holds the slot.
+    lim.inFlight(("acme", "u-pat-1")) shouldBe 1
+    errOf(rows(fx, "customer"))._3.error shouldBe "too_many_requests"
+    arrowIds(drain(streamedOf(ok))) shouldBe Vector(0, 1, 2)
+    awaitDrained(lim)
+    assertOneSlotLeft(lim)
+  }
+
+  it should "be freed once when the client abandons a streamed body mid-way" in {
+    val lim = new UserLimiter(perUser = 1, total = 64)
+    val fx  = fixture(limiter = Some(lim), dataRows = 3000)
+    val ok  = okOf(rows(fx, "customer", "format=arrow"))
+    lim.inFlightTotal shouldBe 1
+    // The server stops pulling after the first chunk (the client went away).
+    streamedOf(ok).bytes.take(1).compile.drain.unsafeRunSync()
+    awaitDrained(lim)
+    fx.closes.get shouldBe 2
+    assertOneSlotLeft(lim)
+  }
+
+  "the executor" should "get the token's restriction without its stmtTimeoutMs, the edge's own wait applying it" in {
+    val r  = TokenRestriction.Unrestricted.copy(maxRows = Some(500), stmtTimeoutMs = Some(5000))
+    val fx = fixture(restriction = r)
+    okOf(rows(fx, "customer"))
+    fx.calls should not be empty
+    fx.calls.foreach(_.caller.restriction shouldBe r.copy(stmtTimeoutMs = None))
   }
