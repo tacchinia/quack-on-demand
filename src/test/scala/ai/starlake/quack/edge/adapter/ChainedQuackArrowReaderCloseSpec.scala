@@ -69,7 +69,8 @@ class ChainedQuackArrowReaderCloseSpec extends AnyFlatSpec with Matchers:
     // The read fails rather than hand out a batch whose root is gone, and releases on its way out.
     outcome.get.left.map(_.getClass) shouldBe Left(classOf[IllegalStateException])
     child.closes.get shouldBe 1
-    chained.loadNextBatch() shouldBe false
+    // Closed before its end: every later read fails too, never a clean end.
+    an[IllegalStateException] should be thrownBy chained.loadNextBatch()
     chained.close()
     child.closes.get shouldBe 1
     disconnects.get shouldBe 1
@@ -84,4 +85,39 @@ class ChainedQuackArrowReaderCloseSpec extends AnyFlatSpec with Matchers:
     chained.getVectorSchemaRoot.getRowCount shouldBe 1
     chained.close()
     child.closes.get shouldBe 1
+  }
+
+  it should "fail, not end cleanly, when read after a close that came before its end" in {
+    // An admin kill (or a PAT revocation) between two batches: a clean end would pass for a whole
+    // result, so a streamed body that trusts it would end as if complete.
+    val child = new GatedChild(
+      TestArrow.readerFor("SELECT 1 AS x"),
+      new CountDownLatch(1),
+      new CountDownLatch(0)
+    )
+    val chained = new ChainedQuackArrowReader(
+      TestArrow.sharedAllocator,
+      child,
+      () => fail("no FETCH expected after the close"),
+      () => (),
+      true
+    )
+    chained.loadNextBatch() shouldBe true
+    chained.close()
+    val e = the[IllegalStateException] thrownBy chained.loadNextBatch()
+    e.getMessage should include("closed")
+  }
+
+  it should "still end cleanly when read after a close that came after its end" in {
+    val child = new GatedChild(
+      TestArrow.readerFor("SELECT 1 AS x"),
+      new CountDownLatch(1),
+      new CountDownLatch(0)
+    )
+    val chained =
+      new ChainedQuackArrowReader(TestArrow.sharedAllocator, child, () => fail(), () => (), false)
+    chained.loadNextBatch() shouldBe true
+    chained.loadNextBatch() shouldBe false
+    chained.close()
+    chained.loadNextBatch() shouldBe false
   }
