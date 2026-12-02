@@ -526,6 +526,26 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
     header(post, "Access-Control-Expose-Headers") shouldBe None
   }
 
+  it should "vary a preflight's answer on what it asked, granted or not" in {
+    val routes = withOrigins(App)
+    for resp <- List(
+        preflight(routes, App),
+        preflight(routes, "https://evil.example"),
+        preflight(routes, App, method = "POST")
+      )
+    do
+      val vary = header(resp, "Vary").getOrElse("").split(",").map(_.trim).toList
+      vary should contain allOf (
+        "Origin",
+        "Access-Control-Request-Method",
+        "Access-Control-Request-Headers"
+      )
+      vary.count(_ == "Origin") shouldBe 1
+    // An ordinary answer does not vary on them.
+    val (resp, _) = run(request(RowsPath, headers = List("Origin" -> App)), routes)
+    header(resp, "Vary").getOrElse("") should not include "Access-Control-Request"
+  }
+
   it should "keep an OPTIONS that is not a preflight a 405" in {
     val routes = withOrigins(App)
     run(request(RowsPath, Method.OPTIONS), routes)._1.status.code shouldBe 405
@@ -718,6 +738,40 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
     clientOf(trusting, "203.0.113.9", Some("198.51.100.7")) shouldBe Right("203.0.113.9")
     // IPv6 is keyed per /64.
     clientOf(edge, "2001:db8:1:2::99", None) shouldBe Right("2001:db8:1:2::/64")
+  }
+
+  it should "warn once per process when X-Forwarded-For arrives from an untrusted peer" in {
+    val warned                  = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    def routes(trusted: String) =
+      new RestEdgeRoutes(cfg().copy(trustedProxies = trusted), canned, warn = warned.add(_): Unit)
+    val untrusted = routes("")
+    (1 to 3).foreach(_ =>
+      run(
+        from(request(RowsPath, headers = List("X-Forwarded-For" -> "198.51.100.7")), "10.0.0.1"),
+        untrusted
+      )
+    )
+    warned.size shouldBe 1
+    warned.peek() shouldBe RestEdgeRoutes.UntrustedForwardWarning
+    warned.peek() should include("QOD_DATA_EDGE_TRUSTED_PROXIES")
+    // Neither the client's nor the peer's address is printed.
+    warned.peek() should not include "198.51.100.7"
+    warned.peek() should not include "10.0.0.1"
+    warned.clear()
+    // A trusted peer's header, or a request with none, says nothing.
+    val trusting = routes("10.0.0.0/8")
+    run(
+      from(request(RowsPath, headers = List("X-Forwarded-For" -> "198.51.100.7")), "10.0.0.1"),
+      trusting
+    )
+    run(from(request(RowsPath), "203.0.113.9"), trusting)
+    warned shouldBe empty
+    // A peer outside a non-empty list is warned about too: a list that misses the proxy.
+    run(
+      from(request(RowsPath, headers = List("X-Forwarded-For" -> "198.51.100.7")), "192.0.2.1"),
+      trusting
+    )
+    warned.size shouldBe 1
   }
 
   it should "never be read from a header the client sets on its own" in {

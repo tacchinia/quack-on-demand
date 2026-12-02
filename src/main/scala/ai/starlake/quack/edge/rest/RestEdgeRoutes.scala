@@ -79,7 +79,11 @@ final class RestEdgeRoutes(
     /** The failed-auth throttle, the SAME instance the handlers record failures in; one of its own
       * (that nothing records in, so it never blocks) when left out.
       */
-    throttle: Option[AuthThrottle] = None
+    throttle: Option[AuthThrottle] = None,
+    /** Where the once-per-process warning about an untrusted `X-Forwarded-For` goes: stderr, as the
+      * logger's default level (ERROR) would swallow it.
+      */
+    warn: String => Unit = msg => System.err.println(msg)
 ) extends LazyLogging:
 
   import RestEdgeRoutes.*
@@ -169,11 +173,21 @@ final class RestEdgeRoutes(
     * untrusted `X-Forwarded-For` hop ([[RestClientKey]]).
     */
   private def clientOf(req: Request[IO]): String =
-    RestClientKey.keyOf(
-      req.remote.map(_.host.toInetAddress),
-      req.headers.get(ci"X-Forwarded-For").fold(Nil)(_.toList.map(_.value)),
-      trustedProxies
-    )
+    val peer         = req.remote.map(_.host.toInetAddress)
+    val forwardedFor = req.headers.get(ci"X-Forwarded-For").fold(Nil)(_.toList.map(_.value))
+    if forwardedFor.nonEmpty && peer.exists(p => !RestClientKey.trusts(trustedProxies, p)) then
+      warnUntrustedForward()
+    RestClientKey.keyOf(peer, forwardedFor, trustedProxies)
+
+  private val untrustedForwardWarned = new java.util.concurrent.atomic.AtomicBoolean(false)
+
+  /** Once per process: a request carried `X-Forwarded-For` from a peer outside `trustedProxies`.
+    * The header was ignored (rightly, if that peer is a client); if the peer is the edge's own
+    * proxy, every client behind it shares its throttle key. The peer's address is not printed: it
+    * may be a client's, and the throttle's own logs name client keys at DEBUG only.
+    */
+  private def warnUntrustedForward(): Unit =
+    if untrustedForwardWarned.compareAndSet(false, true) then warn(UntrustedForwardWarning)
 
   /** The 429 of a client blocked for failed authentication, with the seconds left on its block;
     * None when it is not blocked.
@@ -270,9 +284,16 @@ final class RestEdgeRoutes(
     }
 
   /** CORS on an edge response, while it is on: `Origin` merged into its `Vary` (every response, so
-    * no cache serves one origin's answer to another), and, when the request's `Origin` is allowed,
-    * that origin and the exposed headers. A preflight answer carries its own grant, or none (a
-    * method other than `GET`), never this one. `Access-Control-Allow-Credentials` is never set.
+    * no cache serves one origin's answer to another; a preflight's also names
+    * `Access-Control-Request-Method` and `Access-Control-Request-Headers`), and, when the request's
+    * `Origin` is allowed, that origin and the exposed headers. A preflight answer carries its own
+    * grant, or none (a method other than `GET`), never this one. `Access-Control-Allow-Credentials`
+    * is never set.
+    *
+    * A client the throttle blocked gets its 429 on a preflight too, ahead of the preflight's
+    * answer: a browser reads a preflight that is not a 2xx as a CORS failure, so the script sees an
+    * opaque network error, not the 429 or its `Retry-After`. Intended: a blocked client costs
+    * nothing, whatever it sends.
     */
   private def withCors(
       resp: Response[IO],
@@ -285,7 +306,16 @@ final class RestEdgeRoutes(
       val tokens = vary.flatMap(_.split(",")).map(_.trim).filter(_.nonEmpty)
       val merged =
         if tokens.exists(_.equalsIgnoreCase("Origin")) then tokens else tokens :+ "Origin"
-      val base = resp.removeHeader(ci"Vary").putHeaders(Header.Raw(ci"Vary", merged.mkString(", ")))
+      // A preflight's answer also depends on what it asked for: a cache must not hand the grant of
+      // one method or header list to another.
+      val asked =
+        if isPreflight then
+          List("Access-Control-Request-Method", "Access-Control-Request-Headers")
+            .filterNot(n => merged.exists(_.equalsIgnoreCase(n)))
+        else Nil
+      val base = resp
+        .removeHeader(ci"Vary")
+        .putHeaders(Header.Raw(ci"Vary", (merged ++ asked).mkString(", ")))
       if isPreflight then base
       else
         origin
@@ -347,6 +377,17 @@ final class RestEdgeRoutes(
   }
 
 object RestEdgeRoutes:
+
+  /** Printed once per process when a request carries `X-Forwarded-For` from a peer outside
+    * `QOD_DATA_EDGE_TRUSTED_PROXIES`.
+    */
+  val UntrustedForwardWarning: String =
+    "WARNING: the REST data edge received X-Forwarded-For from a peer outside " +
+      "QOD_DATA_EDGE_TRUSTED_PROXIES and ignored it: its failed-authentication throttle keyed the " +
+      "request by that peer. If the peer is your reverse proxy or load balancer, every client " +
+      "behind it shares one key, and one client's bad tokens block them all: add the proxy's own " +
+      "addresses to QOD_DATA_EDGE_TRUSTED_PROXIES. If clients reach the edge directly, ignore " +
+      "this. (Printed once per process.)"
 
   /** The first path segment the edge serves, `/data/...`. */
   val Prefix: String = "data"
