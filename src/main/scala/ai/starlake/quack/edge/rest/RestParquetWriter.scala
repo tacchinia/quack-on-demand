@@ -263,9 +263,11 @@ object RestParquetWriter extends LazyLogging:
     @volatile private var stream: ArrowArrayStream         = null
     @volatile private var copy: Fiber[IO, Throwable, Unit] = null
     @volatile var opener: Fiber[IO, Throwable, Unit]       = null
-    @volatile private var in: InputStream                  = null
-    private val inOpened                                   = new AtomicBoolean(false)
-    private val closed                                     = new AtomicBoolean(false)
+    // Opens the pipe's write end when the COPY failed before it did (see [[startCopy]]).
+    @volatile private var releaser: Fiber[IO, Throwable, Unit] = null
+    @volatile private var in: InputStream                      = null
+    private val inOpened                                       = new AtomicBoolean(false)
+    private val closed                                         = new AtomicBoolean(false)
 
     /** The node read (the first batch) and the pipe reads; forcing one forces the whole write. */
     val reads: ForcedReads = new ForcedReads(
@@ -311,13 +313,14 @@ object RestParquetWriter extends LazyLogging:
           inOpened.set(true)
         }.start
         _ <- IO { opener = o }
-        _ <- c.join.flatMap {
+        r <- c.join.flatMap {
           case Outcome.Succeeded(_) => IO.unit
           case _                    =>
             IO.blocking(if !inOpened.get then new FileOutputStream(pipe.toFile).close())
               .attempt
               .void
         }.start
+        _ <- IO { releaser = r }
       yield ()
 
     /** The next bytes the pipe holds, or None at its end. */
@@ -348,7 +351,12 @@ object RestParquetWriter extends LazyLogging:
               while ch.read(buf) >= 0 do buf.clear()
             }.attempt
               .start
-              .flatMap(d => c.join *> IO.blocking(Try(ch.close())) *> d.join)
+              // The channel stays open until the COPY's own release of the opening has run: that
+              // one opens the write end, which waits for good once no reader is left.
+              .flatMap { d =>
+                c.join *> Option(releaser).fold(IO.unit)(_.join.void) *>
+                  IO.blocking(Try(ch.close())) *> d.join
+              }
               .as(true)
         }
 

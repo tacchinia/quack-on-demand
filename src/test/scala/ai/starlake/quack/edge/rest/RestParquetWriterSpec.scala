@@ -236,7 +236,8 @@ class RestParquetWriterSpec extends AnyFlatSpec with Matchers:
           openPipe = _ => throw new java.io.IOException("too many open files")
         )
       }
-      val out = failed.attempt.timeout(20.seconds).unsafeRunSync()
+      // The open is uncancelable: a plain timeout would wait for it, so a hang must fail here.
+      val out = failed.attempt.timeoutAndForget(20.seconds).unsafeRunSync()
       out.left.toOption.map(_.getMessage) shouldBe Some("too many open files")
       Files.exists(dir.get) shouldBe false
     finally source.close()
