@@ -52,18 +52,26 @@ Quack on Demand has been installed.
 
 {{- if .Values.dataEdge.enabled }}
 
-# Read-only REST data edge (/data/v1 on the manager port, PAT bearer only)
+# Read-only REST data edge (/data/v1 on the manager port, PAT or tenant OIDC bearer)
 
   With the admin UI / REST port-forward above, mint a PAT (qod auth pat create),
-  then (replace <tenant>/<db>/<schema>/<table>):
+  or use a JWT of the tenant's own OIDC provider, then (replace
+  <tenant>/<db>/<schema>/<table>; add &format=arrow or &format=parquet for a
+  streamed body):
 
     curl -H "Authorization: Bearer <qod_pat_...>" \
       "http://localhost:{{ .Values.service.rest.port }}/data/v1/tenant/<tenant>/database/<db>/schemas/<schema>/tables/<table>/rows?limit=10"
 
   To publish it, route only the /data/ prefix to the manager Service (a
   reverse proxy, or ingress paths `/data/` with pathType Prefix): the default
-  ingress path `/` exposes the admin API and the console too. The proxy must
-  rate-limit per client and per Authorization value. In-cluster callers reach
+  ingress path `/` exposes the admin API and the console too. The edge
+  throttles failed authentication per client and caps each user's requests
+  in flight (429);
+{{- if .Values.dataEdge.trustedProxies }} it reads X-Forwarded-For from {{ .Values.dataEdge.trustedProxies }}.
+{{- else }} behind a proxy, set dataEdge.trustedProxies to its
+  addresses, or every client shares the proxy's throttle budget.
+{{- end }}
+  Keep volumetric rate limits at the proxy or a WAF. In-cluster callers reach
   the whole manager port, whatever the proxy allows.
 {{- end }}
 

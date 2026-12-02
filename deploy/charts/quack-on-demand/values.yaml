@@ -118,8 +118,12 @@ service:
 #           pathType: Prefix
 # Ingress controllers do not reliably refuse dot segments or encoded slashes;
 # the edge answers every request under /data/ itself (a 404 included), so none
-# of those reaches a manager route. Rate-limit per client and per Authorization value at the Ingress
-# controller: the edge has no throttle of its own.
+# of those reaches a manager route. The edge throttles failed authentication
+# per client and caps each user's requests in flight (dataEdge below); list
+# the controller's addresses in dataEdge.trustedProxies so it tells clients
+# apart, and keep volumetric rate limits at the controller or a WAF.
+# Streamed Arrow / Parquet answers can run up to dataEdge.maxStreamSec (600 s):
+# raise the controller's read timeout to match.
 ingress:
   enabled: false
   className: ""
@@ -353,14 +357,51 @@ quack:
   tls:
     enabled: false
 
-# Read-only REST data edge (tables and views as GET resources, JSON or CSV,
-# personal access tokens only), served under /data/v1 on the manager port
-# (service.rest, plain HTTP like the rest of the manager). Off by default
-# (QOD_DATA_EDGE_ENABLED). A PAT may use it unless its `tools` axis is set
-# without `rest`. Expose it through a reverse proxy or the ingress above
-# routing only `/data/`; in-cluster callers reach the whole manager port.
+# Read-only REST data edge (tables and views as GET resources: JSON or CSV,
+# and rows also as streamed Arrow IPC or Parquet), served under /data/v1 on
+# the manager port (service.rest, plain HTTP like the rest of the manager).
+# Off by default (QOD_DATA_EDGE_ENABLED). The bearer is a personal access
+# token (one whose `tools` axis is set must list `rest`) or a JWT of the
+# path tenant's own OIDC provider (`qod tenant set-auth`). Expose it through
+# a reverse proxy or the ingress above routing only `/data/`; in-cluster
+# callers reach the whole manager port.
+#
+# Every other key below is left empty by default, and then the manager's own
+# default applies (shown in brackets); set one to render its QOD_DATA_EDGE_*
+# variable. The throttle and the caps are per manager replica.
 dataEdge:
   enabled: false
+  # Browser origins allowed cross-origin (scheme://host[:port], comma-
+  # separated), or "*". Empty: CORS off. Only /data/ answers carry CORS
+  # headers, and credentials are never allowed. (QOD_DATA_EDGE_CORS_ALLOWED_ORIGINS)
+  corsAllowedOrigins: ""
+  # CIDRs of the reverse proxies or load balancers in front of the edge, whose
+  # X-Forwarded-For keys the failed-authentication throttle. Set it whenever
+  # the edge sits behind one: otherwise every client shares the proxy's
+  # address, and one client's bad tokens block them all. (QOD_DATA_EDGE_TRUSTED_PROXIES)
+  trustedProxies: ""
+  # A client failing authentication more than failuresPerWindow [20] times
+  # within windowSec [60] is answered 429 too_many_auth_failures for blockSec
+  # [300]; maxEntries [100000] client keys are tracked.
+  # (QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW / _AUTH_WINDOW_SEC / _AUTH_BLOCK_SEC
+  # / _AUTH_THROTTLE_MAX_ENTRIES)
+  authThrottle:
+    failuresPerWindow: ""
+    windowSec: ""
+    blockSec: ""
+    maxEntries: ""
+  # Requests one user may have in flight [4], whatever the number of their
+  # tokens; 429 too_many_requests past it. At most the edge's
+  # QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS [256]. (QOD_DATA_EDGE_MAX_CONCURRENT_PER_USER)
+  maxConcurrentPerUser: ""
+  # Parquet bodies written at once across the edge [2], one per user; each
+  # runs an in-process DuckDB with 64 MB outside the JVM heap.
+  # (QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET)
+  maxConcurrentParquet: ""
+  # Longest a streamed Arrow or Parquet answer may run once its result has
+  # arrived, in seconds [600]; at least QOD_DATA_EDGE_STMT_TIMEOUT_SEC. An
+  # Ingress or proxy read timeout must allow for it. (QOD_DATA_EDGE_MAX_STREAM_SEC)
+  maxStreamSec: ""
 
 flightsql:
   tls:
