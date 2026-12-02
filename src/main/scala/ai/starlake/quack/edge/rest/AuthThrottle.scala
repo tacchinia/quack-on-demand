@@ -201,9 +201,10 @@ object AuthThrottle extends LazyLogging:
         origin = RestAuth.Origin
       )
 
-  /** Which refusals are authentication failures: every 401, and the two 403s that judge the
-    * credential rather than the data (the token's tenant is not the path's; its tools axis lacks
-    * `rest`). An authorization denial, a 404 or a 400 comes from a principal that already
+  /** Which refusals are authentication failures: a 401 (the handlers count it only for a request
+    * that presented a PAT or a JWT, [[RestAuth.presentsCredential]]), and the two 403s that judge
+    * the credential rather than the data (the token's tenant is not the path's; its tools axis
+    * lacks `rest`). An authorization denial, a 404 or a 400 comes from a principal that already
     * authenticated, whom the per-user cap bounds instead.
     */
   def counts(e: RestError): Boolean = e match

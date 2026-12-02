@@ -2110,7 +2110,32 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
       .rows("acme", "acme_lake", "main", table, req(auth = List(s"Bearer $token"), client = client))
       .unsafeRunSync()
 
-  "the failed-auth throttle" should "answer 429 to a blocked client, valid token included, before any PAT lookup" in {
+  "the failed-auth throttle" should "never count a request that presented no credential to look up" in {
+    // No header, Basic, a bearer that is neither a PAT nor a JWS: refused with no lookup, so not
+    // the load the throttle sheds, and never a way to block everyone behind one address.
+    val fx      = fixture()
+    val without = List(Nil, List("Basic dXNlcjpwYXNz"), List("Bearer not-a-token"))
+    (1 to 30).foreach { _ =>
+      without.foreach { auth =>
+        val refused = errOf(
+          fx.handlers
+            .rows(
+              "acme",
+              "acme_lake",
+              "main",
+              "customer",
+              req(auth = auth, client = "198.51.100.7")
+            )
+            .unsafeRunSync()
+        )
+        refused._1 shouldBe StatusCode.Unauthorized
+      }
+    }
+    fx.patLookups.get shouldBe 0
+    okOf(rowsAs(fx, Token, "198.51.100.7"))
+  }
+
+  it should "answer 429 to a blocked client, valid token included, before any PAT lookup" in {
     val reg = new io.micrometer.core.instrument.simple.SimpleMeterRegistry
     val fx  = fixture(metrics = new RestEdgeInstruments(reg))
     (1 to 20).foreach { i =>
