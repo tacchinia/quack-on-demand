@@ -67,9 +67,10 @@ object RestEdgeHandlers:
           None
         )
 
-/** The REST edge's request lifecycle after the HTTP shell: authenticate the PAT, resolve the target
-  * with MCP `run_sql`'s rules, pick the snapshot with the preview endpoint's rules, probe the
-  * schema, parse and render ONE SELECT, execute it and encode the result.
+/** The REST edge's request lifecycle after the HTTP shell: authenticate the bearer (a PAT, or a JWT
+  * of the path tenant's own OIDC provider), resolve the target with MCP `run_sql`'s rules, pick the
+  * snapshot with the preview endpoint's rules, probe the schema, parse and render ONE SELECT,
+  * execute it and encode the result.
   *
   * The edge is a thin translator. It holds no policy: grants, column and row policies, the pools
   * axis inside the executor, `branchOnly` and the token's timeout all run in the injected
@@ -123,7 +124,11 @@ final class RestEdgeHandlers(
     /** The heap `/rows` pages may hold at once; [[RestEdgeRoutes]] gives a page's share back once
       * its response is written.
       */
-    pageBudget: RestPageBudget = RestPageBudget.Unbounded
+    pageBudget: RestPageBudget = RestPageBudget.Unbounded,
+    /** Bearer JWTs of the path tenant's own OIDC provider ([[RestOidc.resolve]]); PATs only when
+      * left out.
+      */
+    resolveOidc: (String, String) => Option[RestPrincipal] = RestAuth.NoOidc
 ) extends LazyLogging:
 
   import RestEdgeHandlers.*
@@ -287,9 +292,14 @@ final class RestEdgeHandlers(
 
   // ---- step 2: authentication ----------------------------------------------------------------
 
-  private def authenticate(tenant: String, req: RestRequest): Step[PatPrincipal] =
+  /** On the blocking pool: the PAT store is a control-plane lookup, and a JWT's verification may
+    * fetch the tenant provider's key set.
+    */
+  private def authenticate(tenant: String, req: RestRequest): Step[RestPrincipal] =
     for
-      p <- EitherT(IO.blocking(RestAuth.authenticate(req.authorization, resolvePat)))
+      p <- EitherT(
+        IO.blocking(RestAuth.authenticate(req.authorization, resolvePat, tenant, resolveOidc))
+      )
       _ <- lift(RestAuth.admit(p, tenant))
     yield p
 
@@ -340,7 +350,7 @@ final class RestEdgeHandlers(
     * with no state) is the same 404 as an object the caller may not read.
     */
   private def resolveTarget(
-      p: PatPrincipal,
+      p: RestPrincipal,
       tenant: String,
       tenantDb: String,
       pool: Option[String]
@@ -378,7 +388,7 @@ final class RestEdgeHandlers(
     * 404 of an ungranted object.
     */
   private def poolKeyFor(
-      p: PatPrincipal,
+      p: RestPrincipal,
       caller: ExecCaller,
       tenant: String,
       db: String,

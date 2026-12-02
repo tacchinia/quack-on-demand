@@ -35,11 +35,15 @@ object RestEdgeEndpoints:
   /** The OpenAPI security scheme name of the PAT bearer. */
   val SecuritySchemeName = "restEdgePat"
 
+  /** The OpenAPI security scheme name of the tenant-OIDC bearer, the alternative to a PAT. */
+  val OidcSecuritySchemeName = "restEdgeOidc"
+
   private val PortNote =
     "Served by the REST data edge under /data/v1 on the manager port when quack-data-edge is " +
       "enabled (QOD_DATA_EDGE_ENABLED); expose it through a reverse proxy with one `/data/` " +
-      "prefix rule. Auth: `Authorization: Bearer <PAT>` only; the token's tools axis must allow " +
-      "`rest`. Parameters: `pool` (default: a read-capable pool of the database), `format` " +
+      "prefix rule. Auth: `Authorization: Bearer <PAT>` (the token's tools axis must allow " +
+      "`rest`) or `Bearer <JWT>` of the tenant's own OIDC provider (it must carry `exp` and name " +
+      "a user provisioned and enabled in the tenant). Parameters: `pool` (default: a read-capable pool of the database), `format` " +
       "(`json` or `csv`; else `Accept`, else JSON)."
 
   private val TimeTravelNote =

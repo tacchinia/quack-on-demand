@@ -3,6 +3,8 @@ package ai.starlake.quack.it
 import ai.starlake.quack.it.authz.AuthzStack
 import ai.starlake.quack.ondemand.runtime.QodNodeTestBinary
 import ai.starlake.quack.ondemand.state.testkit.TestPostgres
+import ai.starlake.quack.security.{JwtTestSigner, MockOidcServer}
+import com.github.tomakehurst.wiremock.client.WireMock.{get as wmGet, okJson, urlPathEqualTo}
 import io.circe.Json
 import io.circe.parser.parse
 import org.scalatest.BeforeAndAfterAll
@@ -21,8 +23,9 @@ import scala.util.Try
   * in-process ([[AuthzStack]], `quack-data-edge` turned on, served under `/data/v1` on the manager
   * port), whose nodes are qod-node processes deciding every statement of a tenant user through the
   * manager's decision endpoint. Nothing on the request path is a test double: the PATs are minted
-  * and revoked through the `/api/auth/pat` routes, and the data is written by the seeded superuser
-  * through the FlightSQL edge.
+  * and revoked through the `/api/auth/pat` routes, the bearer JWTs are verified by acme's own OIDC
+  * provider (a WireMock IdP with a local JWKS, configured through `/api/tenant/setAuth`), and the
+  * data is written by the seeded superuser through the FlightSQL edge.
   *
   * Environment gate: every test CANCELS (never fails, never aborts the suite) on Windows (the stack
   * spawns nodes through the bash script and reaps them with kill-quack-nodes.sh), without the test
@@ -52,6 +55,7 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
   private lazy val work: Path = Files.createTempDirectory("qod-rest-e2e").toRealPath()
 
   private var stack: AuthzStack               = null
+  private var idp: MockOidcServer.Server      = null
   private var tokens: Tokens                  = null
   private var lakeDb: String                  = "" // acme's DuckLake tenant-db, also its catalog
   private var fileDb: String                  = "" // acme's encrypted duckdb-file tenant-db
@@ -63,6 +67,12 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
   override def beforeAll(): Unit =
     if missing.isEmpty then
       try
+        idp = MockOidcServer.boot()
+        // acme's provider is a Keycloak realm on the mock IdP: its JWKS at the realm's path.
+        idp.wireMockServer.stubFor(
+          wmGet(urlPathEqualTo(s"/realms/$Realm/protocol/openid-connect/certs"))
+            .willReturn(okJson(JwtTestSigner.jwksJson().noSpaces))
+        )
         stack = new AuthzStack(
           "rest_e2e",
           restPort = ManagerPort,
@@ -85,11 +95,13 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
         provisionWorld()
         provisionData()
         provisionCredentials()
+        provisionOidc()
       catch case t: Throwable => setupFailure = Some(t)
 
   override def afterAll(): Unit =
     try if stack != null then stack.stop()
     finally
+      Try(Option(idp).foreach(_.shutdown()))
       Try {
         val tree = Files.walk(work)
         try tree.sorted(java.util.Comparator.reverseOrder()).forEach(p => Files.deleteIfExists(p))
@@ -257,6 +269,33 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
       bob = mint(bob, "e2e-bob")
     )
     stack.post("/api/auth/pat/revoke", obj("id" -> s(tokens.aliceRevoked.id)), token = alice)
+
+  /** acme's own OIDC provider; globex has none, so its paths verify no JWT. Set last: the PATs above
+    * are minted from password sessions.
+    */
+  private def provisionOidc(): Unit =
+    stack.post(
+      "/api/tenant/setAuth",
+      obj(
+        "name"         -> s(Acme),
+        "authProvider" -> s("keycloak"),
+        "authConfig"   -> Json.obj(
+          "baseUrl"  -> s(idp.baseUrl),
+          "realm"    -> s(Realm),
+          "clientId" -> s(OidcAudience)
+        )
+      )
+    )
+
+  /** A bearer JWT of acme's own OIDC provider carrying `claims` (with an `exp`). */
+  private def jwtWith(name: String, claims: Map[String, Any]): Pat =
+    Pat(
+      s"oidc-$name",
+      JwtTestSigner.mint(claims, s"${idp.baseUrl}/realms/$Realm", Some(OidcAudience))
+    )
+
+  /** A bearer JWT of acme's own OIDC provider naming `user` by its subject. */
+  private def jwtFor(user: String): Pat = jwtWith(user, Map("sub" -> user))
 
   // ---- HTTP ----------------------------------------------------------------------------------
 
@@ -498,6 +537,24 @@ class RestEdgeEndToEndSpec extends AnyFlatSpec with Matchers with BeforeAndAfter
     mcpOnly.error._1 shouldBe "forbidden"
   }
 
+  "an OIDC bearer of the tenant's own provider" should "read as its user, through its grants" in {
+    val jwt = Some(jwtFor("alice"))
+    ints(okResp(get(rowsOf("orders"), jwt, "select=o_id&order=o_id&limit=3")), "o_id") shouldBe
+      List(10, 20, 30)
+    // The same grants as alice's PAT: the ungranted table is the missing one's 404.
+    val denied  = get(rowsOf("secret"), jwt)
+    val missing = get(rowsOf("no_such_table"), jwt)
+    denied.status shouldBe 404
+    (denied.status, denied.body) shouldBe (missing.status, missing.body)
+    // Verified by acme's provider only: globex has none, and a user acme never provisioned
+    // (bob is globex's) is refused like a bad token.
+    get(s"$Globex/database/$lakeDb/schemas", jwt).status shouldBe 401
+    get(lake("schemas"), Some(jwtFor("bob"))).status shouldBe 401
+    // A name taken from an email claim the provider does not mark verified binds no row.
+    val unverified = jwtWith("mail", Map("sub" -> "s-1", "email" -> "alice"))
+    get(lake("schemas"), Some(unverified)).status shouldBe 401
+  }
+
   // ---- cap precedence ---------------------------------------------------------------------
 
   "the row cap" should "be min(limit or defaultLimit, maxRows, the token's maxRows)" in {
@@ -647,6 +704,10 @@ object RestEdgeEndToEndSpec:
   val LakeSchema = "tpch1"
   val FileSchema = "app"
   val ColdPool   = "zcold"
+
+  /** acme's Keycloak realm on the mock IdP, and the audience it expects: its client id. */
+  val Realm        = "e2e"
+  val OidcAudience = "qod-rest-e2e"
 
   val DefaultLimit = 3
   val MaxRows      = 6

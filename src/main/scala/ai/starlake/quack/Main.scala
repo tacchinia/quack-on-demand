@@ -2002,11 +2002,12 @@ object Main extends IOApp with LazyLogging:
           IO(logger.info(s"module ${m.name}: starting")) *> m.start(moduleCtxFor(m))
         )
 
-      // REST data edge (quack-data-edge): PAT bearer only, every request one SELECT through the SAME
-      // routed executor MCP run_sql uses. The data statement runs with recordExecution = true, so
-      // statement history and metering see it like any other door; the schema probe runs
-      // unrecorded, like FlightSQL's prepare-time probe, and is recorded only when refused. Served
-      // under /data/ on the manager's own listener, mounted ahead of the manager's routes.
+      // REST data edge (quack-data-edge): a PAT bearer, or a JWT of the path tenant's own OIDC
+      // provider, every request one SELECT through the SAME routed executor MCP run_sql uses. The
+      // data statement runs with recordExecution = true, so statement history and metering see it
+      // like any other door; the schema probe runs unrecorded, like FlightSQL's prepare-time probe,
+      // and is recorded only when refused. Served under /data/ on the manager's own listener,
+      // mounted ahead of the manager's routes.
       val restEdge: Option[ai.starlake.quack.edge.rest.RestEdgeRoutes] =
         Option.when(restCfgResolved.enabled) {
           // What /rows pages may hold of the heap at once. A body the server never pulls (a
@@ -2042,7 +2043,14 @@ object Main extends IOApp with LazyLogging:
                 source = caller.source,
                 patId = caller.patId
               ),
-            pageBudget = pageBudget
+            pageBudget = pageBudget,
+            // Bearer JWTs: the path tenant's OWN provider only, never the manager-wide chain, and
+            // only for a registered tenant, checked before the registry is asked.
+            resolveOidc = new ai.starlake.quack.edge.rest.RestOidc(
+              tenantId = t => sup.getTenant(t).map(_.id),
+              providerFor = tenantOidcRegistry.forTenant,
+              findUser = (t, u) => sup.findUserForLogin(t, u)
+            ).resolve
           )
           new ai.starlake.quack.edge.rest.RestEdgeRoutes(
             restCfgResolved,

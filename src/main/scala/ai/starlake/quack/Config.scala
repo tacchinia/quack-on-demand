@@ -1797,14 +1797,15 @@ final case class QuackNativeConfig(
   )
 
 /** The read-only REST data edge (`quack-data-edge` block): `GET /data/v1/...` on the manager's
-  * port, over PAT bearer auth, translating one request into one SELECT through the routed executor.
-  * Off by default. Exposure is the reverse proxy's: one `/data/` prefix rule.
+  * port, over PAT or tenant-OIDC bearer auth, translating one request into one SELECT through the
+  * routed executor. Off by default. Exposure is the reverse proxy's: one `/data/` prefix rule.
   */
 final case class RestEdgeConfig(
     @field @ConfigField(
       envVar = "QOD_DATA_EDGE_ENABLED",
       description =
-        "Serve the read-only REST data edge under /data/v1 on the manager port (PAT bearer, GET only)."
+        "Serve the read-only REST data edge under /data/v1 on the manager port (PAT or tenant " +
+          "OIDC bearer, GET only)."
     )
     enabled: Boolean,
     @field @ConfigField(

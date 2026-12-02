@@ -4503,9 +4503,11 @@ paths:
       description: 'List the schemas of a database the caller can read: `[{"name"}]`.
         Served by the REST data edge under /data/v1 on the manager port when quack-data-edge
         is enabled (QOD_DATA_EDGE_ENABLED); expose it through a reverse proxy with
-        one `/data/` prefix rule. Auth: `Authorization: Bearer <PAT>` only; the token''s
-        tools axis must allow `rest`. Parameters: `pool` (default: a read-capable
-        pool of the database), `format` (`json` or `csv`; else `Accept`, else JSON).'
+        one `/data/` prefix rule. Auth: `Authorization: Bearer <PAT>` (the token''s
+        tools axis must allow `rest`) or `Bearer <JWT>` of the tenant''s own OIDC
+        provider (it must carry `exp` and name a user provisioned and enabled in the
+        tenant). Parameters: `pool` (default: a read-capable pool of the database),
+        `format` (`json` or `csv`; else `Accept`, else JSON).'
       operationId: getDataV1TenantTenantDatabaseTenantdbSchemas
       parameters:
       - name: tenant
@@ -4541,6 +4543,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
       security:
       - restEdgePat: []
+      - restEdgeOidc: []
   /data/v1/tenant/{tenant}/database/{tenantDb}/schemas/{schema}/tables:
     get:
       tags:
@@ -4549,9 +4552,11 @@ paths:
         "type": "table"|"view"}]`; a schema with nothing visible is a 404. Served
         by the REST data edge under /data/v1 on the manager port when quack-data-edge
         is enabled (QOD_DATA_EDGE_ENABLED); expose it through a reverse proxy with
-        one `/data/` prefix rule. Auth: `Authorization: Bearer <PAT>` only; the token''s
-        tools axis must allow `rest`. Parameters: `pool` (default: a read-capable
-        pool of the database), `format` (`json` or `csv`; else `Accept`, else JSON).'
+        one `/data/` prefix rule. Auth: `Authorization: Bearer <PAT>` (the token''s
+        tools axis must allow `rest`) or `Bearer <JWT>` of the tenant''s own OIDC
+        provider (it must carry `exp` and name a user provisioned and enabled in the
+        tenant). Parameters: `pool` (default: a read-capable pool of the database),
+        `format` (`json` or `csv`; else `Accept`, else JSON).'
       operationId: getDataV1TenantTenantDatabaseTenantdbSchemasSchemaTables
       parameters:
       - name: tenant
@@ -4592,6 +4597,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
       security:
       - restEdgePat: []
+      - restEdgeOidc: []
   /data/v1/tenant/{tenant}/database/{tenantDb}/schemas/{schema}/tables/{table}:
     get:
       tags:
@@ -4600,12 +4606,13 @@ paths:
         `{"name", "type", "columns": [{"name", "type"}]}`. Served by the REST data
         edge under /data/v1 on the manager port when quack-data-edge is enabled (QOD_DATA_EDGE_ENABLED);
         expose it through a reverse proxy with one `/data/` prefix rule. Auth: `Authorization:
-        Bearer <PAT>` only; the token''s tools axis must allow `rest`. Parameters:
-        `pool` (default: a read-capable pool of the database), `format` (`json` or
-        `csv`; else `Accept`, else JSON). DuckLake tables only: at most one of `asOf`
-        (snapshot id), `asOfTag`, `asOfTs` (ISO-8601); the pinned snapshot comes back
-        in `X-QoD-Snapshot`. A view is read at the current state, with no `X-QoD-Snapshot`,
-        and `asOf*` on it is a 400 `invalid_selector`.'
+        Bearer <PAT>` (the token''s tools axis must allow `rest`) or `Bearer <JWT>`
+        of the tenant''s own OIDC provider (it must carry `exp` and name a user provisioned
+        and enabled in the tenant). Parameters: `pool` (default: a read-capable pool
+        of the database), `format` (`json` or `csv`; else `Accept`, else JSON). DuckLake
+        tables only: at most one of `asOf` (snapshot id), `asOfTag`, `asOfTs` (ISO-8601);
+        the pinned snapshot comes back in `X-QoD-Snapshot`. A view is read at the
+        current state, with no `X-QoD-Snapshot`, and `asOf*` on it is a 400 `invalid_selector`.'
       operationId: getDataV1TenantTenantDatabaseTenantdbSchemasSchemaTablesTable
       parameters:
       - name: tenant
@@ -4651,6 +4658,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
       security:
       - restEdgePat: []
+      - restEdgeOidc: []
   /data/v1/tenant/{tenant}/database/{tenantDb}/schemas/{schema}/tables/{table}/rows:
     get:
       tags:
@@ -4665,12 +4673,13 @@ paths:
         cut the page. Served by the REST data edge under /data/v1 on the manager port
         when quack-data-edge is enabled (QOD_DATA_EDGE_ENABLED); expose it through
         a reverse proxy with one `/data/` prefix rule. Auth: `Authorization: Bearer
-        <PAT>` only; the token''s tools axis must allow `rest`. Parameters: `pool`
-        (default: a read-capable pool of the database), `format` (`json` or `csv`;
-        else `Accept`, else JSON). DuckLake tables only: at most one of `asOf` (snapshot
-        id), `asOfTag`, `asOfTs` (ISO-8601); the pinned snapshot comes back in `X-QoD-Snapshot`.
-        A view is read at the current state, with no `X-QoD-Snapshot`, and `asOf*`
-        on it is a 400 `invalid_selector`.'
+        <PAT>` (the token''s tools axis must allow `rest`) or `Bearer <JWT>` of the
+        tenant''s own OIDC provider (it must carry `exp` and name a user provisioned
+        and enabled in the tenant). Parameters: `pool` (default: a read-capable pool
+        of the database), `format` (`json` or `csv`; else `Accept`, else JSON). DuckLake
+        tables only: at most one of `asOf` (snapshot id), `asOfTag`, `asOfTs` (ISO-8601);
+        the pinned snapshot comes back in `X-QoD-Snapshot`. A view is read at the
+        current state, with no `X-QoD-Snapshot`, and `asOf*` on it is a 400 `invalid_selector`.'
       operationId: getDataV1TenantTenantDatabaseTenantdbSchemasSchemaTablesTableRows
       parameters:
       - name: tenant
@@ -4716,6 +4725,7 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
       security:
       - restEdgePat: []
+      - restEdgeOidc: []
   /health:
     get:
       operationId: getHealth
@@ -12654,7 +12664,15 @@ components:
   securitySchemes:
     restEdgePat:
       type: http
-      description: A personal access token (qod_pat_...). The only credential the
-        REST data edge accepts.
+      description: A personal access token (qod_pat_...) of a user of the path tenant;
+        a token restricted on its tools axis must list `rest`.
       scheme: bearer
       bearerFormat: PAT
+    restEdgeOidc:
+      type: http
+      description: A JWT of the path tenant's own OIDC provider (an ID token, or an
+        access token whose audience is the tenant's client id), verified by that provider
+        only, never by a manager-wide one; it must carry `exp` and name a user provisioned
+        and enabled in the tenant.
+      scheme: bearer
+      bearerFormat: JWT

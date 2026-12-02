@@ -155,7 +155,12 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
         userId = Some("u-pat-carol")
       )
     )
+    // dave holds no grant of his own: his pool access comes from the group `analysts`, which only
+    // the bearer JWT names (the REST edge's OIDC bearer).
+    store.upsertUserIdentity(RbacUser("u-dave", Some("acme"), "dave", "user"))
+    val analysts = ok(s.createGroup("acme", "analysts"))
     s.restore()
+    ok(s.grantPoolPermission("acme", None, None, Some(analysts.id)))
     s
 
   private val ColdKey = PoolKey("acme", "acme_cold", "cpool")
@@ -244,6 +249,9 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
   final class Fixture(val handlers: RestEdgeHandlers, val calls: ListBuffer[Call]):
     val closes = new AtomicInteger()
 
+    /** How many times the PAT store was asked. */
+    val patLookups = new AtomicInteger()
+
   private val baseCfg = RestEdgeConfig(
     enabled = true,
     defaultLimit = 1000,
@@ -260,7 +268,8 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
       respond: Option[AtomicInteger => Responder] = None,
       stmtTimeout: Option[FiniteDuration] = None,
       catalog: DuckLakeCatalogReader = reader,
-      pageBudget: RestPageBudget = RestPageBudget.Unbounded
+      pageBudget: RestPageBudget = RestPageBudget.Unbounded,
+      oidc: Map[(String, String), RestPrincipal] = Map.empty
   ): Fixture =
     val calls                           = ListBuffer.empty[Call]
     val pats: Map[String, PatPrincipal] = Map(
@@ -277,13 +286,14 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
       new RestEdgeHandlers(
         cfg,
         sup,
-        pats.get,
+        t => { fx.patLookups.incrementAndGet(); pats.get(t) },
         executor(recorded = true),
         executor(recorded = false),
         (_, _) => catalog,
         tags,
         stmtTimeout = stmtTimeout,
-        pageBudget = pageBudget
+        pageBudget = pageBudget,
+        resolveOidc = (t, jwt) => oidc.get((t, jwt))
       ),
       calls
     )
@@ -1184,3 +1194,71 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     // With no filter, the node's refusal is not the client's doing.
     errOf(rows(fixture(respond = Some(invalid)), "customer"))._1 shouldBe StatusCode.BadGateway
   }
+
+  // ---- OIDC bearer ------------------------------------------------------------------------------
+
+  private val Jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJkYXZlIn0.c2ln"
+
+  private val dave = RestPrincipal(
+    RbacUser("u-dave", Some("acme"), "dave", "user"),
+    TokenRestriction.Unrestricted,
+    patId = None,
+    jwtRoles = Set("analyst"),
+    jwtGroups = Set("finance", "analysts"),
+    jwtClaims = Map("sub" -> "dave", "exp" -> "1")
+  )
+
+  "an OIDC bearer" should "run through the executor as its user, with the token's roles, groups and claims" in {
+    val fx  = fixture(oidc = Map(("acme", Jwt) -> dave))
+    val out = fx.handlers
+      .rows("acme", "acme_lake", "main", "customer", req(auth = List(s"Bearer $Jwt")))
+      .unsafeRunSync()
+    okOf(out)
+    fx.patLookups.get shouldBe 0 // the PAT store is never asked for a JWT
+    fx.calls.map(_.caller).distinct.foreach { c =>
+      c.identity shouldBe "dave"
+      c.connectionId shouldBe "rest-oidc-u-dave"
+      c.patId shouldBe None
+      (c.source, c.edge) shouldBe ("rest-data", "rest-data")
+      c.jwtRoles shouldBe Set("analyst")
+      c.jwtGroups shouldBe Set("finance", "analysts")
+      c.jwtClaims shouldBe Map("sub" -> "dave", "exp" -> "1")
+      c.superuserAdmissible shouldBe false
+      c.system shouldBe false
+    }
+    // Its probe runs unrecorded and its data statement recorded, as for a PAT.
+    fx.calls.map(c => (c.sql.endsWith("LIMIT 0"), c.recorded)) shouldBe
+      List((true, false), (false, true))
+  }
+
+  it should "reach a pool only through the groups its token names" in {
+    // Without the token's group, dave may use no pool of the database: the pick admits none.
+    val bare = dave.copy(jwtRoles = Set.empty, jwtGroups = Set.empty)
+    val fx   = fixture(oidc = Map(("acme", Jwt) -> bare))
+    val e    = errOf(
+      fx.handlers
+        .rows("acme", "acme_lake", "main", "customer", req(auth = List(s"Bearer $Jwt")))
+        .unsafeRunSync()
+    )
+    e._1 shouldBe StatusCode.NotFound
+    fx.calls shouldBe empty
+  }
+
+  it should "answer the PAT's 401 when the path tenant's resolver does not verify it" in {
+    // Verified for acme only: the same token on globex's path is not.
+    val fx = fixture(oidc = Map(("acme", Jwt) -> dave))
+    val e  = errOf(
+      fx.handlers
+        .rows("globex", "globex_lake", "main", "customer", req(auth = List(s"Bearer $Jwt")))
+        .unsafeRunSync()
+    )
+    val garbage = errOf(
+      fx.handlers
+        .rows("acme", "acme_lake", "main", "customer", req(auth = List("Bearer qod_pat_nope")))
+        .unsafeRunSync()
+    )
+    (e._1, e._3.error) shouldBe (StatusCode.Unauthorized, "unauthorized")
+    e._3 shouldBe garbage._3
+    fx.calls shouldBe empty
+  }
+

@@ -54,7 +54,7 @@ object Banner:
     * judged by the node like any other door's, so the line only says how a client authenticates.
     */
   def restLine(host: String, port: Int): String =
-    s"REST (data)   : http://${display(host)}:$port/data/v1  (PAT bearer, read-only)"
+    s"REST (data)   : http://${display(host)}:$port/data/v1  (PAT or tenant OIDC bearer, read-only)"
 
   /** The post-startup banner: printed once REST and FlightSQL are both listening. `restHost` /
     * `flightHost` of 0.0.0.0 render as localhost so the endpoints are copy-pasteable. Client

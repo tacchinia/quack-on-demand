@@ -72,6 +72,21 @@ object JwtTestSigner:
     jwt.sign(new RSASSASigner(keyPair.toRSAPrivateKey))
     jwt.serialize()
 
+  /** Sign exactly `claims` with the test key (RS256), adding nothing: no default `exp`, `iat` or
+    * `nbf`. For the cases [[mint]] cannot express, such as a token without an expiry.
+    */
+  def mintRaw(claims: JWTClaimsSet): String =
+    val header = new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(keyPair.getKeyID).build()
+    val jwt    = new SignedJWT(header, claims)
+    jwt.sign(new RSASSASigner(keyPair.toRSAPrivateKey))
+    jwt.serialize()
+
+  /** An unsigned (`alg=none`) compact JWT carrying exactly `claims`: `header.payload.` with an
+    * empty signature segment.
+    */
+  def unsigned(claims: JWTClaimsSet): String =
+    new com.nimbusds.jwt.PlainJWT(claims).serialize()
+
   /** Build a JWKS JSON object containing the test public key, in the shape
     * that OidcBearerAuthenticator's JWKS resolver (Nimbus RemoteJWKSet) expects.
     *

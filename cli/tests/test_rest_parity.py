@@ -50,7 +50,7 @@ EXCLUSIONS = {
     "/api/internal/authz/decide",
     # Read-only REST data edge (quack-data-edge): served under /data/v1 on the
     # manager port to machine-to-machine clients (low-code tools, services) with
-    # a PAT bearer. Humans read data through `qod sql` or MCP, so no CLI surface
+    # a PAT or tenant-OIDC JWT bearer. Humans read data through `qod sql` or MCP, so no CLI surface
     # is warranted.
     "/data/v1/tenant/{tenant}/database/{tenantDb}/schemas",
     "/data/v1/tenant/{tenant}/database/{tenantDb}/schemas/{schema}/tables",

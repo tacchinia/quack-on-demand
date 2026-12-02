@@ -124,3 +124,34 @@ class RoutedExecutorSpec extends AnyFlatSpec with Matchers:
     f.routed.map((c, eff) => (c.system, eff.map(e => (e.user.id, e.user.tenant)))) shouldBe
       List((false, Some(("u-root", None))))
   }
+
+  // ---- a verified bearer JWT's roles, groups and claims (the REST data edge's OIDC bearer) -----
+
+  /** A tenant user with no grant of their own; pool access comes from a group a JWT names. */
+  private def withGroupGrant(f: Fixture): Unit =
+    f.store.upsertUserIdentity(RbacUser(id = "u-dave", tenant = Some("acme"), "dave", "user"))
+    val group = f.sup.createGroup("acme", "analysts").unsafeRunSync().toOption.get
+    f.sup.grantPoolPermission("acme", None, None, Some(group.id)).unsafeRunSync()
+    f.sup.createRole("acme", "reader").unsafeRunSync()
+
+  it should "widen the handshake by the caller's JWT groups and roles, and carry its claims" in {
+    val f = new Fixture
+    withGroupGrant(f)
+    val plain = ExecCaller.unrestricted("rest-oidc-u-dave", "dave", superuserAdmissible = false)
+    f.exec(plain).left.toOption.map(_.getClass.getSimpleName) shouldBe Some("AccessDenied")
+    f.routed shouldBe Nil
+    val jwt = plain.copy(
+      jwtRoles = Set("reader"),
+      jwtGroups = Set("analysts"),
+      jwtClaims = Map("sub" -> "dave")
+    )
+    f.exec(jwt)
+    val eff = f.routed.map(_._2).headOption.flatten.getOrElse(fail("not routed"))
+    eff.user.id shouldBe "u-dave"
+    eff.groups.map(_.name) shouldBe List("analysts")
+    eff.roles.map(_.name) shouldBe List("reader")
+    eff.claims shouldBe Map("sub" -> "dave")
+    // The same user with another token's roles: decided again, not served the first set.
+    f.exec(plain).left.toOption.map(_.getClass.getSimpleName) shouldBe Some("AccessDenied")
+    f.routed.size shouldBe 1
+  }
