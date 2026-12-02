@@ -795,10 +795,22 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
   "RestUnstarted" should "run every registered action, in order, at most once" in {
     val ran = scala.collection.mutable.ListBuffer.empty[String]
     val u   = new RestUnstarted
-    u.onRelease(IO(ran += "metering").void)
-    u.onRelease(IO.raiseError(new IllegalStateException("boom")))
-    u.onRelease(IO(ran += "slot").void)
+    u.onRelease(IO(ran += "metering").void).unsafeRunSync()
+    u.onRelease(IO.raiseError(new IllegalStateException("boom"))).unsafeRunSync()
+    u.onRelease(IO(ran += "slot").void).unsafeRunSync()
     u.fire.attempt.unsafeRunSync().isLeft shouldBe true
     u.fire.unsafeRunSync()
     ran.toList shouldBe List("metering", "slot")
+  }
+
+  it should "run an action registered after it fired at once, so a late registration is not lost" in {
+    // The watchdog can release a body before the metering registers (a first batch that took
+    // nearly maxStreamSec leaves the watchdog no time): the request must still be counted.
+    val ran = scala.collection.mutable.ListBuffer.empty[String]
+    val u   = new RestUnstarted
+    u.fire.unsafeRunSync()
+    u.onRelease(IO(ran += "metering").void).unsafeRunSync()
+    ran.toList shouldBe List("metering")
+    u.fire.unsafeRunSync()
+    ran.toList shouldBe List("metering")
   }

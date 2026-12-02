@@ -1494,7 +1494,7 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     val fx        = fixture(cfg = baseCfg.copy(maxStreamSec = 1))
     val s         = streamedOf(okOf(rows(fx, "customer", "format=arrow")))
     val unstarted = new AtomicInteger()
-    s.unstarted.onRelease(IO(unstarted.incrementAndGet()).void)
+    s.unstarted.onRelease(IO(unstarted.incrementAndGet()).void).unsafeRunSync()
     awaitClosed(fx, 2)
     // The hook a never-started body fires, once.
     val until = System.nanoTime() + 5.seconds.toNanos
