@@ -72,4 +72,27 @@ trait BasicAuthProvider extends AutoCloseable:
 trait BearerAuthProvider extends AutoCloseable:
   def name: String
   def authenticate(token: String): Either[String, AuthenticatedProfile]
+
+  /** [[authenticate]], telling a token the provider refused from one it could not judge at all
+    * ([[BearerVerdict.Unavailable]]: its key set could not be read). A caller that counts refusals
+    * against its client (the REST data edge's throttle) must not count an outage of the provider,
+    * which every client of the tenant meets at once. The default reads every failure as a refusal;
+    * a provider that fetches its keys overrides it.
+    */
+  def verify(token: String): BearerVerdict =
+    authenticate(token).fold(BearerVerdict.Refused(_), BearerVerdict.Verified(_))
+
   def close(): Unit = ()
+
+/** What a bearer provider made of a token ([[BearerAuthProvider.verify]]). `Refused` and
+  * `Unavailable` carry the provider's reason, which can quote the token's claims: log it at DEBUG
+  * at most, never answer it.
+  */
+enum BearerVerdict:
+  case Verified(profile: AuthenticatedProfile)
+  case Refused(why: String)
+
+  /** The provider could not judge the token: its key set is unreachable, malformed, or its refresh
+    * is rate limited. Nothing is known about the token; the caller should retry.
+    */
+  case Unavailable(why: String)

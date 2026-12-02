@@ -156,6 +156,39 @@ class OidcBearerAuthenticatorJwksSpec extends AnyFlatSpec with Matchers with Bef
       case Right(p) => fail(s"a token was accepted as '${p.username}' on a failed key set")
   }
 
+  it should "tell a key set it could not read from a token it refused (verify)" in {
+    // An outage: an error status, an oversized set, a port nothing listens on. Asked again at once,
+    // the refresh is rate-limited, which is still an outage, never a refusal of the token.
+    val closedPort = {
+      val s = new ServerSocket(0);
+      try s.getLocalPort
+      finally s.close()
+    }
+    for url <- List(
+        s"${idp.base}/jwks-500",
+        s"${idp.base}/jwks-60k",
+        s"http://127.0.0.1:$closedPort/jwks"
+      )
+    do
+      val auth = authenticatorFor(url)
+      try
+        (1 to 2).foreach { _ =>
+          withClue(url)(auth.verify(token) shouldBe a[BearerVerdict.Unavailable])
+        }
+      finally auth.close()
+    // A readable key set: a token signed by another key, or for another audience, is refused.
+    val ok = authenticatorFor(s"${idp.base}/jwks")
+    try
+      ok.verify(token) shouldBe a[BearerVerdict.Verified]
+      val otherAudience =
+        JwtTestSigner.mint(Map("sub" -> "alice"), issuer = Issuer, audience = Some("other"))
+      ok.verify(otherAudience) shouldBe a[BearerVerdict.Refused]
+      ok.verify("not.a.jwt") shouldBe a[BearerVerdict.Refused]
+      // authenticate keeps its answers.
+      ok.authenticate(otherAudience).isLeft shouldBe true
+    finally ok.close()
+  }
+
   // Nimbus' retriever followed a redirect, so a Keycloak base URL on http behind a proxy that
   // redirects to the real address worked, and must go on working. The client follows a redirect to
   // the same scheme, or to https, never from https to http and never to another scheme, and the

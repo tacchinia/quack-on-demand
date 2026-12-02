@@ -48,9 +48,9 @@ class RestAuthSpec extends AnyFlatSpec with Matchers:
     patId = None
   )
 
-  private val recordingOidc: (String, String) => Option[RestPrincipal] = (t, j) =>
+  private val recordingOidc: RestAuth.OidcResolver = (t, j) =>
     jwts += ((t, j))
-    Some(Dave)
+    Right(Dave)
 
   private def authJwt(headers: String*) =
     RestAuth.authenticate(headers.toList, resolve, "acme", recordingOidc)
@@ -200,8 +200,18 @@ class RestAuthSpec extends AnyFlatSpec with Matchers:
   it should "refuse a resolved principal that is not tenant-scoped" in {
     val root =
       RestPrincipal(RbacUser("u-root", None, "root", "admin"), TokenRestriction.Unrestricted, None)
-    RestAuth.authenticate(List("Bearer a.b.c"), resolve, "acme", (_, _) => Some(root)) shouldBe
+    RestAuth.authenticate(List("Bearer a.b.c"), resolve, "acme", (_, _) => Right(root)) shouldBe
       Left(RestError.Unauthorized)
+  }
+
+  it should "pass the resolver's 503s through, never folded into the 401" in {
+    for e <- List(RestError.AuthUnavailable, RestError.AuthBusy) do
+      RestAuth.authenticate(List("Bearer a.b.c"), resolve, "acme", (_, _) => Left(e)) shouldBe
+        Left(e)
+      e.status.code shouldBe 503
+      e.code shouldBe "auth_unavailable"
+      // Neither says anything about the token: the throttle does not count them.
+      AuthThrottle.counts(e) shouldBe false
   }
 
   it should "answer 401 to a JWT when no resolver is wired (PATs only)" in {

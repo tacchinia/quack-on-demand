@@ -63,7 +63,7 @@ class RestEdgeInstrumentsSpec extends AnyFlatSpec with Matchers:
       .counter("qod_data_edge_stream_aborts_total", "route", "none", "format", "none")
       .count() shouldBe 1.0
     Rejection.values.map(_.label).toSet shouldBe
-      Set("edge_busy", "auth_failures", "user_cap", "parquet_cap")
+      Set("edge_busy", "auth_failures", "user_cap", "parquet_cap", "oidc_busy")
   }
 
   it should "export the duration in seconds with its fixed buckets on Prometheus" in {

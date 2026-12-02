@@ -2,7 +2,7 @@ package ai.starlake.quack.edge.auth
 
 import ai.starlake.quack.edge.BoundedHttp
 import ai.starlake.sql.TooDeep
-import com.nimbusds.jose.JWSAlgorithm
+import com.nimbusds.jose.{JWSAlgorithm, KeySourceException}
 import com.nimbusds.jose.jwk.source.{JWKSource, JWKSourceBuilder}
 import com.nimbusds.jose.proc.{JWSVerificationKeySelector, SecurityContext}
 import com.nimbusds.jose.util.{Resource, ResourceRetriever}
@@ -57,6 +57,23 @@ class OidcBearerAuthenticator(
     processor
 
   override def authenticate(token: String): Either[String, AuthenticatedProfile] =
+    verify(token) match
+      case BearerVerdict.Verified(p)      => Right(p)
+      case BearerVerdict.Refused(why)     => Left(why)
+      case BearerVerdict.Unavailable(why) => Left(why)
+
+  /** A key set that cannot be read (unreachable, an error status, a body that is not a key set, a
+    * refusal of [[ai.starlake.quack.edge.BoundedHttp]]) or whose refresh Nimbus rate-limits is
+    * [[BearerVerdict.Unavailable]]: Nimbus throws a `KeySourceException` for exactly those, before
+    * any signature is checked. Everything else is a refusal.
+    *
+    * The rate limit is the one blur: a token whose key id is not in the cached set asks for a
+    * refresh, and within the limiter's window (one refresh per 30 s) that ask is refused with the
+    * same exception, so a token naming an unknown key reads as unavailable then, not as refused. It
+    * costs nothing to answer (no fetch, no lookup), and a token signed with a key the provider
+    * rotated in is answered as soon as the next refresh is allowed.
+    */
+  override def verify(token: String): BearerVerdict =
     // A signed token is the issuer's to build, and a tenant admin picks the issuer: a claim nested
     // thousands of levels deep passes the signature check, and the code that prints or walks it
     // (flattenClaims prints each claim with toString, a few frames a level) overflows the stack. A
@@ -64,30 +81,32 @@ class OidcBearerAuthenticator(
     // under IOApp, on one anonymous callback or one bearer token. TooDeep.orElse catches it on the
     // thread that overflowed, where the stack is unwound and nothing is left half-done, and the
     // token is refused.
-    TooDeep.orElse[Either[String, AuthenticatedProfile]](
-      Left(s"$providerName token is nested too deeply")
+    TooDeep.orElse[BearerVerdict](
+      BearerVerdict.Refused(s"$providerName token is nested too deeply")
     )(validated(token))
 
-  private def validated(token: String): Either[String, AuthenticatedProfile] =
+  private def validated(token: String): BearerVerdict =
+    def failed(e: Exception): String =
+      // Some exceptions have no message: Nimbus' rate limit on refreshing a key set is one, and
+      // the answer read "token validation failed: null". Their class says what happened.
+      s"$providerName token validation failed: " +
+        Option(e.getMessage).getOrElse(e.getClass.getSimpleName)
     try
       val claims: JWTClaimsSet = jwtProcessor.process(token, null)
-      for
-        _ <- checkIssuer(claims)
-        _ <- checkAudience(claims)
-        _ <- checkExpiry(claims)
-        // A token naming no one is refused rather than named "unknown", which a row could hold.
-        username <- extractUsername(claims).toRight(
-          s"$providerName: the token names no user (no preferred_username, email or sub)"
-        )
-      yield profileOf(claims, username)
+      val checked              =
+        for
+          _ <- checkIssuer(claims)
+          _ <- checkAudience(claims)
+          _ <- checkExpiry(claims)
+          // A token naming no one is refused rather than named "unknown", which a row could hold.
+          username <- extractUsername(claims).toRight(
+            s"$providerName: the token names no user (no preferred_username, email or sub)"
+          )
+        yield profileOf(claims, username)
+      checked.fold(BearerVerdict.Refused(_), BearerVerdict.Verified(_))
     catch
-      case e: Exception =>
-        // Some exceptions have no message: Nimbus' rate limit on refreshing a key set is one, and
-        // the answer read "token validation failed: null". Their class says what happened.
-        Left(
-          s"$providerName token validation failed: " +
-            Option(e.getMessage).getOrElse(e.getClass.getSimpleName)
-        )
+      case e: KeySourceException => BearerVerdict.Unavailable(failed(e))
+      case e: Exception          => BearerVerdict.Refused(failed(e))
 
   private def checkIssuer(claims: JWTClaimsSet): Either[String, Unit] =
     val iss = Option(claims.getIssuer).getOrElse("")

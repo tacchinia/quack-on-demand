@@ -96,13 +96,16 @@ object RestEdgeInstruments:
     *   - `auth_failures`: the 429 of a client blocked for repeated failed authentications;
     *   - `user_cap`: the 429 of a principal at its own concurrency cap;
     *   - `parquet_cap`: the 429 of a Parquet body over its caps (one per principal, and
-    *     `maxConcurrentParquet` for the edge).
+    *     `maxConcurrentParquet` for the edge);
+    *   - `oidc_busy`: the 503 `auth_unavailable` of a bearer JWT whose tenant already has
+    *     `maxOidcVerificationsPerTenant` verifications running (its identity provider is slow).
     */
   enum Rejection(val label: String):
     case EdgeBusy     extends Rejection("edge_busy")
     case AuthFailures extends Rejection("auth_failures")
     case UserCap      extends Rejection("user_cap")
     case ParquetCap   extends Rejection("parquet_cap")
+    case OidcBusy     extends Rejection("oidc_busy")
 
   /** The duration buckets' upper bounds: a listing takes milliseconds, a streamed page up to
     * `maxStreamSec`.
