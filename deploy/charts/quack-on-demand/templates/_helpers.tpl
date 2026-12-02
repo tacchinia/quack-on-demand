@@ -199,6 +199,9 @@ azure.credentialChain, else workload_identity when workload identity is on.
 {{- fail "apiKey was removed: the manager no longer accepts a static API key; use a personal access token" }}
 {{- end }}
 {{- end }}
+{{- if and .Values.dataEdge.enabled .Values.ingress.enabled (not (trim (toString (.Values.dataEdge.trustedProxies | default "")))) }}
+{{- fail "dataEdge.trustedProxies is required while dataEdge.enabled and ingress.enabled are both set: behind the Ingress controller every client reaches the data edge from the controller's address, so they would share one failed-authentication throttle key and one client's bad tokens would block them all. Set it to the controller's own addresses (CIDRs, for example the controller pods' range), and have the controller send X-Forwarded-For" }}
+{{- end }}
 {{- $_ := required "admin.password or admin.existingSecret is required: it seeds the admin on first boot, and nobody can log in without one" (or .Values.admin.existingSecret .Values.admin.password) }}
 {{- if hasKey (.Values.env | default dict) "QOD_POD_IP" }}
 {{- fail "env.QOD_POD_IP must stay unset: the chart sets it from the downward API (status.podIP), and nodes call the address it names for their verdicts" }}

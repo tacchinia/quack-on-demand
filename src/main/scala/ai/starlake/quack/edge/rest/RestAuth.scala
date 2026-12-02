@@ -72,6 +72,24 @@ object RestAuth:
   /** The JWT resolver of an edge that accepts PATs only. */
   val NoOidc: OidcResolver = (_, _) => Left(RestError.Unauthorized)
 
+  /** Whether the request presents a credential the edge would look up or verify: one
+    * `Authorization` header whose bearer is a PAT or shaped like a JWS, within [[MaxTokenBytes]].
+    * Anything else (no header, two of them, `Basic`, a bearer of neither shape) is refused by
+    * [[authenticate]] without a store call or a verifier, so it is not the load the failed-auth
+    * throttle sheds and is never counted against the client: a health probe or a browser that sends
+    * no token must not get everyone behind its address blocked.
+    */
+  def presentsCredential(authorization: List[String]): Boolean =
+    authorization match
+      case List(header) =>
+        ScimEndpoints
+          .stripBearer(header)
+          .exists(t =>
+            t.getBytes(UTF_8).length <= MaxTokenBytes &&
+              (t.startsWith(PatStore.TokenPrefix) || JwsShape.matches(t))
+          )
+      case _ => false
+
   /** The principal behind the request's `Authorization` values, or 401; or, for a JWT only, the
     * resolver's 503 (never counted by the throttle: [[AuthThrottle.counts]]).
     *

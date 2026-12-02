@@ -218,3 +218,16 @@ class RestAuthSpec extends AnyFlatSpec with Matchers:
     RestAuth.authenticate(List("Bearer a.b.c"), resolve, "acme") shouldBe
       Left(RestError.Unauthorized)
   }
+
+  "presentsCredential" should "hold only for one bearer that is a PAT or shaped like a JWS" in {
+    RestAuth.presentsCredential(List("Bearer qod_pat_anything")) shouldBe true
+    RestAuth.presentsCredential(List("Bearer aaa.bbb.ccc")) shouldBe true
+    RestAuth.presentsCredential(Nil) shouldBe false
+    RestAuth.presentsCredential(List("Basic dXNlcjpwYXNz")) shouldBe false
+    RestAuth.presentsCredential(List("Bearer not-a-token")) shouldBe false
+    RestAuth.presentsCredential(List("Bearer aaa.bbb.")) shouldBe false
+    RestAuth.presentsCredential(List("Bearer qod_pat_a", "Bearer qod_pat_b")) shouldBe false
+    RestAuth.presentsCredential(
+      List("Bearer qod_pat_" + "x" * RestAuth.MaxTokenBytes)
+    ) shouldBe false
+  }

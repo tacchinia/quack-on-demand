@@ -84,8 +84,8 @@
   every label from a fixed vocabulary (no tenant, path or principal).
 
 - **A failed-authentication throttle and a per-user cap on the REST data edge** (starlake-ai/qod#120,
-  slice 2). A client failing authentication (a `401`, or the `403` of a token for another tenant or
-  without `rest`) more than `QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW` (20) times within
+  slice 2). A client failing authentication with a PAT or a JWT (a `401`, or the `403` of a token for another tenant
+  or without `rest`; a request with no token is refused but not counted) more than `QOD_DATA_EDGE_AUTH_FAILURES_PER_WINDOW` (20) times within
   `QOD_DATA_EDGE_AUTH_WINDOW_SEC` (60 s) is answered `429 too_many_auth_failures` with
   `Retry-After` on every request for `QOD_DATA_EDGE_AUTH_BLOCK_SEC` (300 s), ahead of the CORS
   preflight, the gates and any credential lookup; a success resets nothing, the account lockout is

@@ -381,7 +381,8 @@ dataEdge:
   # address, and one client's bad tokens block them all. List only the
   # proxies' own addresses, never a range clients connect from: a client
   # inside a trusted range writes the left-most X-Forwarded-For hop, which is
-  # then its key. (QOD_DATA_EDGE_TRUSTED_PROXIES)
+  # then its key. Required while dataEdge.enabled and ingress.enabled are both
+  # set (the chart refuses to render without it). (QOD_DATA_EDGE_TRUSTED_PROXIES)
   trustedProxies: ""
   # A client failing authentication more than failuresPerWindow [20] times
   # within windowSec [60] is answered 429 too_many_auth_failures for blockSec

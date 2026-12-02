@@ -493,9 +493,15 @@ final class RestEdgeHandlers(
     * refused it already; this check covers a block placed while the request was on its way. Every
     * authentication failure then counts against the client ([[authFailure]]); the 503 of a JWT its
     * provider could not judge, or of a tenant whose verifications are all taken ([[RestOidc]]),
-    * says nothing about the token and is not counted.
+    * says nothing about the token and is not counted, and neither is a request that presented no
+    * credential the edge would look up ([[RestAuth.presentsCredential]]).
     */
   private def authenticate(tenant: String, req: RestRequest): Step[RestPrincipal] =
+    // Only a request that presented a credential is counted: one refused without a lookup or a
+    // verification (no header, `Basic`, a bearer that is neither a PAT nor a JWS) costs nothing.
+    val counted: RestError => IO[RestError] =
+      if RestAuth.presentsCredential(req.authorization) then authFailure(req.client)
+      else IO.pure
     val attempt =
       for
         _ <- lift(
@@ -503,8 +509,8 @@ final class RestEdgeHandlers(
         )
         p <- EitherT(
           IO.blocking(RestAuth.authenticate(req.authorization, resolvePat, tenant, resolveOidc))
-        ).leftSemiflatMap(authFailure(req.client))
-        _ <- lift(RestAuth.admit(p, tenant)).leftSemiflatMap(authFailure(req.client))
+        ).leftSemiflatMap(counted)
+        _ <- lift(RestAuth.admit(p, tenant)).leftSemiflatMap(counted)
       yield p
     attempt.leftSemiflatTap {
       case _: RestError.TooManyAuthFailures =>
