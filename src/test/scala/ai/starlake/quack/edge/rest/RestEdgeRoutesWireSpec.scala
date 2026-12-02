@@ -70,9 +70,11 @@ class RestEdgeRoutesWireSpec extends AnyFlatSpec with Matchers:
     }
   )
 
-  private def withEdge[A](f: Int => A): A =
+  private def withEdge[A](f: Int => A): A = withEdgeOf(cfg)(f)
+
+  private def withEdgeOf[A](c: RestEdgeConfig)(f: Int => A): A =
     val edge = new RestEdgeRoutes(
-      cfg,
+      c,
       canned,
       newRequestId = () => {
         val id = java.util.UUID.randomUUID().toString
@@ -173,4 +175,24 @@ class RestEdgeRoutesWireSpec extends AnyFlatSpec with Matchers:
       body should not include "X-QoD-Truncated"
       // The aborted body gives its page back all the same.
       awaitReleased(lastRid)
+    }
+
+  "a CORS preflight" should "be answered 204 on the wire, with the grant and no credentials" in
+    withEdgeOf(cfg.copy(corsAllowedOrigins = "https://app.example.com")) { port =>
+      val resp = raw(
+        port,
+        s"OPTIONS $RowsPath HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example.com\r\n" +
+          "Access-Control-Request-Method: GET\r\n" +
+          "Access-Control-Request-Headers: authorization\r\nConnection: close\r\n\r\n"
+      )
+      statusOf(resp) shouldBe 204
+      headerOf(resp, "Access-Control-Allow-Origin") shouldBe Some("https://app.example.com")
+      headerOf(resp, "Access-Control-Allow-Methods") shouldBe Some("GET")
+      headerOf(resp, "Access-Control-Allow-Credentials") shouldBe None
+      // The streamed answer exposes its paging header to the origin's scripts.
+      val got = get(port, "mode=ok", "Origin: https://app.example.com\r\n")
+      statusOf(got) shouldBe 200
+      headerOf(got, "Access-Control-Allow-Origin") shouldBe Some("https://app.example.com")
+      headerOf(got, "Access-Control-Expose-Headers").getOrElse("") should include("X-QoD-Limit")
+      headerOf(got, "Vary").getOrElse("") should include("Origin")
     }

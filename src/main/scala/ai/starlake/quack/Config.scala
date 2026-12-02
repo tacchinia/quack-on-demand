@@ -1848,8 +1848,20 @@ final case class RestEdgeConfig(
       description =
         "Most format=parquet answers being written at once across the edge (one per user, whatever their tokens); past it a request gets 429 too_many_requests. Each runs an in-process DuckDB with a 64 MB memory limit outside the JVM heap."
     )
-    maxConcurrentParquet: Int = 2
-)
+    maxConcurrentParquet: Int = 2,
+    @field @ConfigField(
+      envVar = "QOD_DATA_EDGE_CORS_ALLOWED_ORIGINS",
+      description =
+        "Comma-separated origins (scheme://host[:port], http or https) browsers may call the data edge from, or `*` for any; empty = CORS off. Applies to /data/ only; credentials are never allowed."
+    )
+    corsAllowedOrigins: String = ""
+):
+  // `def`, not a val: ConfigRegistry pairs declared fields with constructor parameters by position.
+  /** The parsed `corsAllowedOrigins`; off when it does not parse, which boot refuses. */
+  def cors: ai.starlake.quack.edge.rest.RestCors =
+    ai.starlake.quack.edge.rest.RestCors
+      .parse(corsAllowedOrigins)
+      .getOrElse(ai.starlake.quack.edge.rest.RestCors.Off)
 
 object RestEdgeConfig:
 
@@ -1892,6 +1904,7 @@ object RestEdgeConfig:
         atLeast(cfg.maxConcurrentRequests, 1, "QOD_DATA_EDGE_MAX_CONCURRENT_REQUESTS"),
         atLeast(cfg.maxStreamSec, 1, "QOD_DATA_EDGE_MAX_STREAM_SEC"),
         atLeast(cfg.maxConcurrentParquet, 1, "QOD_DATA_EDGE_MAX_CONCURRENT_PARQUET"),
+        ai.starlake.quack.edge.rest.RestCors.parse(cfg.corsAllowedOrigins).left.toOption,
         // A stream's deadline runs from the result's arrival; one shorter than the statement wait
         // would end a stream before a buffered page of the same statement would have timed out.
         Option.when(cfg.maxStreamSec >= 1 && cfg.maxStreamSec < cfg.stmtTimeoutSec)(

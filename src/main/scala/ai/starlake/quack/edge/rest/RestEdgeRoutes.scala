@@ -46,7 +46,10 @@ import java.util.UUID
   *   - the trailer fields of a streamed answer, which Tapir cannot express: the route leaves them
   *     in the request's [[RestTrailers]] slot and they are attached here, written by Ember after
   *     the last chunk. A streamed body that fails after its first byte makes Ember drop the
-  *     connection without the terminating chunk, so a client never reads a cut stream as whole.
+  *     connection without the terminating chunk, so a client never reads a cut stream as whole;
+  *   - CORS ([[RestCors]]), when origins are configured: the `OPTIONS` preflight, answered here
+  *     ahead of the gates and the in-flight cap, and the CORS headers on every response the edge
+  *     gives, errors included. Nothing outside `/data/` ever carries them.
   *
   * Credentials are the handlers' ([[RestAuth]]): a PAT in `Authorization` only. The manager's
   * session cookie, static API key and Basic auth are never read here.
@@ -62,6 +65,8 @@ final class RestEdgeRoutes(
   import RestEdgeRoutes.*
 
   private val tapirRoutes: HttpRoutes[IO] = Http4sServerInterpreter[IO]().toRoutes(endpoints)
+
+  private val cors: RestCors = cfg.cors
 
   private val inFlight: Semaphore[IO] =
     Semaphore[IO](cfg.maxConcurrentRequests.toLong).unsafeRunSync()
@@ -130,19 +135,78 @@ final class RestEdgeRoutes(
       .removeHeader(ci"Accept")
       .putHeaders(Header.Raw(ci"X-Request-Id", rid))
       .withAttribute(RestEdgeEndpoints.TrailersAttribute, trailers)
-    val req = accept.fold(base)(a => base.withAttribute(RestEdgeEndpoints.AcceptAttribute, a))
-    gate(req) match
-      case Some(refused) => IO.pure(decorate(refused, rid))
-      case None          =>
-        // The permit covers computing the response, never writing it: a body a broken connection
-        // never pulls would otherwise hold its permit for good. A streamed body's first bytes are
-        // pulled by the handler, so they are inside it.
-        IO.uncancelable { poll =>
-          inFlight.tryAcquire.flatMap {
-            case false => IO.pure(decorate(busy, rid))
-            case true  => poll(respond(req, rid, trailers)).guarantee(inFlight.release)
-          }
-        }
+    val req    = accept.fold(base)(a => base.withAttribute(RestEdgeEndpoints.AcceptAttribute, a))
+    val origin = req0.headers.get(ci"Origin").map(_.head.value)
+    // A preflight is answered before the gates (it is an OPTIONS) and the in-flight cap: it costs
+    // nothing and carries no credential.
+    val pre      = preflight(req, origin)
+    val answered = pre match
+      case Some(p) => IO.pure(decorate(p, rid))
+      case None    =>
+        gate(req) match
+          case Some(refused) => IO.pure(decorate(refused, rid))
+          case None          =>
+            // The permit covers computing the response, never writing it: a body a broken
+            // connection never pulls would otherwise hold its permit for good. A streamed body's
+            // first bytes are pulled by the handler, so they are inside it.
+            IO.uncancelable { poll =>
+              inFlight.tryAcquire.flatMap {
+                case false => IO.pure(decorate(busy, rid))
+                case true  => poll(respond(req, rid, trailers)).guarantee(inFlight.release)
+              }
+            }
+    answered.map(withCors(_, origin, isPreflight = pre.isDefined))
+
+  /** The answer to a CORS preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`),
+    * only while CORS is on: 204, granting `GET` with `Authorization` and `Accept` to an allowed
+    * origin that asks for `GET`, and a bare 204 to anyone else (the browser then refuses the call).
+    * Any other `OPTIONS` stays the gates' 405.
+    */
+  private def preflight(req: Request[IO], origin: Option[String]): Option[Response[IO]] =
+    val requested = req.headers.get(ci"Access-Control-Request-Method").map(_.head.value)
+    Option.when(
+      cors.enabled && req.method == Method.OPTIONS && origin.isDefined && requested.isDefined
+    ) {
+      origin
+        .flatMap(cors.allowOrigin)
+        .filter(_ => requested.contains(RestCors.AllowMethods))
+        .fold(Response[IO](Status.NoContent))(allowed =>
+          Response[IO](Status.NoContent).putHeaders(
+            Header.Raw(ci"Access-Control-Allow-Origin", allowed),
+            Header.Raw(ci"Access-Control-Allow-Methods", RestCors.AllowMethods),
+            Header.Raw(ci"Access-Control-Allow-Headers", RestCors.AllowHeaders),
+            Header.Raw(ci"Access-Control-Max-Age", RestCors.MaxAgeSec.toString)
+          )
+        )
+    }
+
+  /** CORS on an edge response, while it is on: `Origin` merged into its `Vary` (every response, so
+    * no cache serves one origin's answer to another), and, when the request's `Origin` is allowed,
+    * that origin and the exposed headers. A preflight answer carries its own grant, or none (a
+    * method other than `GET`), never this one. `Access-Control-Allow-Credentials` is never set.
+    */
+  private def withCors(
+      resp: Response[IO],
+      origin: Option[String],
+      isPreflight: Boolean
+  ): Response[IO] =
+    if !cors.enabled then resp
+    else
+      val vary   = resp.headers.get(ci"Vary").toList.flatMap(_.toList).map(_.value)
+      val tokens = vary.flatMap(_.split(",")).map(_.trim).filter(_.nonEmpty)
+      val merged =
+        if tokens.exists(_.equalsIgnoreCase("Origin")) then tokens else tokens :+ "Origin"
+      val base = resp.removeHeader(ci"Vary").putHeaders(Header.Raw(ci"Vary", merged.mkString(", ")))
+      if isPreflight then base
+      else
+        origin
+          .flatMap(cors.allowOrigin)
+          .fold(base)(a =>
+            base.putHeaders(
+              Header.Raw(ci"Access-Control-Allow-Origin", a),
+              Header.Raw(ci"Access-Control-Expose-Headers", RestCors.ExposeHeaders)
+            )
+          )
 
   /** The trailer fields a streamed answer left in its slot, if any, evaluated by Ember after the
     * last chunk.
