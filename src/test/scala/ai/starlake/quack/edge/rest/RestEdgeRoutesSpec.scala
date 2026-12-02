@@ -39,6 +39,7 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
     "requestId"     -> Json.fromString(req.requestId),
     "authorization" -> Json.fromValues(req.authorization.map(Json.fromString)),
     "accept"        -> req.accept.fold(Json.Null)(Json.fromString),
+    "client"        -> Json.fromString(req.client),
     "note"          -> Json.fromString("é漢😀")
   )
 
@@ -439,7 +440,11 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
 
   private val App = "https://app.example.com"
 
-  private def withOrigins(origins: String, endpoints: List[ServerEndpoint[RestEdgeEndpoints.Caps, IO]] = canned, max: Int = 8) =
+  private def withOrigins(
+      origins: String,
+      endpoints: List[ServerEndpoint[RestEdgeEndpoints.Caps, IO]] = canned,
+      max: Int = 8
+  ) =
     new RestEdgeRoutes(cfg(max).copy(corsAllowedOrigins = origins), endpoints)
 
   private def preflight(
@@ -529,8 +534,8 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "mark every response, errors included, and expose the edge's headers to the origin" in {
-    val routes   = withOrigins(App)
-    val (ok, _)  = run(request(RowsPath, headers = List("Origin" -> App)), routes)
+    val routes  = withOrigins(App)
+    val (ok, _) = run(request(RowsPath, headers = List("Origin" -> App)), routes)
     ok.status.code shouldBe 200
     header(ok, "Access-Control-Allow-Origin") shouldBe Some(App)
     header(ok, "Access-Control-Expose-Headers") shouldBe Some(RestCors.ExposeHeaders)
@@ -538,8 +543,8 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
     header(ok, "Access-Control-Allow-Credentials") shouldBe None
     header(ok, "Vary") shouldBe Some("Authorization, Origin")
     for (path, code) <- List(
-        "/data/v1/nope"                                          -> 404,
-        "/data/v1/tenant/acme/database/acme_lake/schemas"        -> 404,
+        "/data/v1/nope"                                               -> 404,
+        "/data/v1/tenant/acme/database/acme_lake/schemas"             -> 404,
         "/data/v1/tenant/acme/database/acme_lake/schemas/main/tables" -> 500
       )
     do
@@ -552,7 +557,8 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
     val (refused, _) = run(request(RowsPath, Method.POST, List("Origin" -> App)), routes)
     refused.status.code shouldBe 405
     header(refused, "Access-Control-Allow-Origin") shouldBe Some(App)
-    val (other, _) = run(request(RowsPath, headers = List("Origin" -> "https://evil.example")), routes)
+    val (other, _) =
+      run(request(RowsPath, headers = List("Origin" -> "https://evil.example")), routes)
     header(other, "Access-Control-Allow-Origin") shouldBe None
     header(other, "Vary") shouldBe Some("Authorization, Origin")
   }
@@ -574,18 +580,30 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
       })
     )
     header(get(RowsPath, "Origin" -> App)._1, "Vary") shouldBe Some("Authorization")
-    header(run(request(RowsPath, headers = List("Origin" -> App)), varying("Authorization, Accept"))._1, "Vary") shouldBe
+    header(
+      run(request(RowsPath, headers = List("Origin" -> App)), varying("Authorization, Accept"))._1,
+      "Vary"
+    ) shouldBe
       Some("Authorization, Accept, Origin")
-    header(run(request(RowsPath, headers = List("Origin" -> App)), varying("Authorization, origin"))._1, "Vary") shouldBe
+    header(
+      run(request(RowsPath, headers = List("Origin" -> App)), varying("Authorization, origin"))._1,
+      "Vary"
+    ) shouldBe
       Some("Authorization, origin")
   }
 
   it should "answer * to any origin when configured with a star, never with credentials" in {
     val (resp, _) =
-      run(request(RowsPath, headers = List("Origin" -> "https://anywhere.example")), withOrigins("*"))
+      run(
+        request(RowsPath, headers = List("Origin" -> "https://anywhere.example")),
+        withOrigins("*")
+      )
     header(resp, "Access-Control-Allow-Origin") shouldBe Some("*")
     header(resp, "Access-Control-Allow-Credentials") shouldBe None
-    header(preflight(withOrigins("*"), "https://anywhere.example"), "Access-Control-Allow-Origin") shouldBe
+    header(
+      preflight(withOrigins("*"), "https://anywhere.example"),
+      "Access-Control-Allow-Origin"
+    ) shouldBe
       Some("*")
   }
 
@@ -659,7 +677,7 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
       }),
       metrics = new ai.starlake.quack.observability.metrics.RestEdgeInstruments(reg)
     )
-    val app = one.routes.orNotFound
+    val app  = one.routes.orNotFound
     val busy =
       (for
         first <- app.run(request(RowsPath)).start
@@ -671,4 +689,105 @@ class RestEdgeRoutesSpec extends AnyFlatSpec with Matchers:
     busy.status.code shouldBe 503
     meter(reg, "none", "503") shouldBe 1.0
     reg.counter("qod_data_edge_rejections_total", "reason", "edge_busy").count() shouldBe 1.0
+  }
+
+  // ---- the failed-auth throttle -----------------------------------------------------------------
+
+  /** `req` as Ember hands it over from the TCP peer `peer`. */
+  private def from(req: Request[IO], peer: String): Request[IO] =
+    val addr = com.comcast.ip4s.SocketAddress(
+      com.comcast.ip4s.IpAddress.fromString(peer).get,
+      com.comcast.ip4s.Port.fromInt(40000).get
+    )
+    req.withAttribute(Request.Keys.ConnectionInfo, Request.Connection(addr, addr, false))
+
+  /** A throttle that blocks a key at its second failure, for 300 s. */
+  private def strictThrottle = new AuthThrottle(1, 60, 300, maxEntries = 100)
+
+  "the client key" should "be the TCP peer, and X-Forwarded-For only behind a trusted proxy" in {
+    val trusting = new RestEdgeRoutes(cfg().copy(trustedProxies = "10.0.0.0/8"), canned)
+    def clientOf(routes: RestEdgeRoutes, peer: String, xff: Option[String]) =
+      val req = request(RowsPath, headers = xff.toList.map("X-Forwarded-For" -> _))
+      json(run(from(req, peer), routes)._2).get[String]("client")
+    // No trusted proxy: the header is ignored, whoever sent it.
+    clientOf(edge, "203.0.113.9", Some("198.51.100.7")) shouldBe Right("203.0.113.9")
+    // Behind a trusted proxy: the right-most untrusted hop.
+    clientOf(trusting, "10.0.0.1", Some("192.0.2.1, 198.51.100.7, 10.0.0.2")) shouldBe
+      Right("198.51.100.7")
+    // A peer outside the list cannot choose its key.
+    clientOf(trusting, "203.0.113.9", Some("198.51.100.7")) shouldBe Right("203.0.113.9")
+    // IPv6 is keyed per /64.
+    clientOf(edge, "2001:db8:1:2::99", None) shouldBe Right("2001:db8:1:2::/64")
+  }
+
+  it should "never be read from a header the client sets on its own" in {
+    val (_, body) = get(RowsPath, "X-Forwarded-For" -> "198.51.100.7")
+    json(body).get[String]("client") shouldBe Right(RestClientKey.Unknown)
+  }
+
+  "a client blocked for failed authentication" should "get 429 on every request, before the preflight, the gates and the in-flight cap" in {
+    val throttle        = strictThrottle
+    val reg             = new io.micrometer.core.instrument.simple.SimpleMeterRegistry
+    val (entered, gate) = (Deferred.unsafe[IO, Unit], Deferred.unsafe[IO, Unit])
+    val reached         = new java.util.concurrent.atomic.AtomicInteger()
+    val routes          = new RestEdgeRoutes(
+      cfg(maxConcurrentRequests = 1).copy(corsAllowedOrigins = App),
+      List(RestEdgeEndpoints.readRows.serverLogic { case (t, _, _, _, req) =>
+        IO(reached.incrementAndGet()) *> entered.complete(()).attempt *> gate.get *>
+          IO.pure(ok(echo(t, req).noSpaces))
+      }),
+      metrics = new ai.starlake.quack.observability.metrics.RestEdgeInstruments(reg),
+      throttle = Some(throttle)
+    )
+    val Blocked = "203.0.113.9"
+    throttle.recordFailure(Blocked) shouldBe false
+    throttle.recordFailure(Blocked) shouldBe true
+    val app          = routes.routes.orNotFound
+    val preflightReq = request(
+      RowsPath,
+      Method.OPTIONS,
+      List("Origin" -> App, "Access-Control-Request-Method" -> "GET")
+    )
+    val program =
+      for
+        // Another client takes the only in-flight permit and holds it.
+        first <- app.run(from(request(RowsPath), "198.51.100.1")).start
+        _     <- entered.get.timeout(5.seconds)
+        get   <- app.run(from(request(RowsPath), Blocked))
+        getB  <- get.body.compile.to(Array)
+        post  <- app.run(from(request(RowsPath, Method.POST), Blocked))
+        pre   <- app.run(from(preflightReq, Blocked))
+        miss  <- app.run(from(request("/data/v1/nope"), Blocked))
+        other <- app.run(from(request(RowsPath), "198.51.100.2"))
+        _     <- gate.complete(())
+        _     <- first.joinWithNever.timeout(5.seconds)
+      yield (get, new String(getB, UTF_8), post, pre, miss, other)
+    val (blocked, body, post, pre, miss, other) = program.unsafeRunSync()
+    blocked.status.code shouldBe 429
+    json(body).get[String]("error") shouldBe Right("too_many_auth_failures")
+    header(blocked, "Retry-After") shouldBe Some("300")
+    assertEdgeHeaders(blocked)
+    List(post, pre, miss).foreach(_.status.code shouldBe 429)
+    // Another client is untouched: here the in-flight cap's 503, as before.
+    other.status.code shouldBe 503
+    reached.get shouldBe 1
+    reg.counter("qod_data_edge_rejections_total", "reason", "auth_failures").count() shouldBe 4.0
+    meter(reg, "none", "429") shouldBe 4.0
+  }
+
+  it should "carry CORS headers for an allowed origin, and be let through once the block ends" in {
+    val now      = new java.util.concurrent.atomic.AtomicLong(0L)
+    val throttle = new AuthThrottle(1, 60, 300, maxEntries = 100, clock = () => now.get)
+    val routes   = new RestEdgeRoutes(
+      cfg().copy(corsAllowedOrigins = App),
+      canned,
+      throttle = Some(throttle)
+    )
+    (1 to 2).foreach(_ => throttle.recordFailure("203.0.113.9"))
+    val (blocked, _) =
+      run(from(request(RowsPath, headers = List("Origin" -> App)), "203.0.113.9"), routes)
+    blocked.status.code shouldBe 429
+    header(blocked, "Access-Control-Allow-Origin") shouldBe Some(App)
+    now.set(300_000L)
+    run(from(request(RowsPath), "203.0.113.9"), routes)._1.status.code shouldBe 200
   }

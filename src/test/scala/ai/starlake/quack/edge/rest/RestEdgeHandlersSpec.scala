@@ -278,7 +278,8 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
       pageBudget: RestPageBudget = RestPageBudget.Unbounded,
       oidc: Map[(String, String), RestPrincipal] = Map.empty,
       parquet: Boolean = true,
-      metrics: RestEdgeInstruments = RestEdgeInstruments.noop
+      metrics: RestEdgeInstruments = RestEdgeInstruments.noop,
+      throttle: Option[AuthThrottle] = None
   ): Fixture =
     val calls                           = ListBuffer.empty[Call]
     val pats: Map[String, PatPrincipal] = Map(
@@ -307,7 +308,8 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
         pageBudget = pageBudget,
         resolveOidc = (t, jwt) => oidc.get((t, jwt)),
         parquetAvailable = parquet,
-        metrics = metrics
+        metrics = metrics,
+        throttle = throttle
       ),
       calls
     )
@@ -318,8 +320,9 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
   private def req(
       query: String = "",
       auth: List[String] = List(s"Bearer $Token"),
-      accept: Option[String] = None
-  ) = RestRequest(auth, accept, query, "rid-0001")
+      accept: Option[String] = None,
+      client: String = RestClientKey.Unknown
+  ) = RestRequest(auth, accept, query, "rid-0001", client = client)
 
   private type Out = Either[(StatusCode, List[Header], ErrorResponse), RestOk]
 
@@ -1276,7 +1279,6 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     fx.calls shouldBe empty
   }
 
-
   // ---- Arrow IPC, streamed ----------------------------------------------------------------------
 
   private def streamedOf(ok: RestOk): RestBody.Streamed = ok.content match
@@ -1327,7 +1329,8 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
 
   private def millisSince(t0: Long): Long = (System.nanoTime() - t0) / 1000000
 
-  private def budget(): RestPageBudget = RestPageBudget.forHeap(1024L * 1024, 64L * 1024 * 1024, 1.hour)
+  private def budget(): RestPageBudget =
+    RestPageBudget.forHeap(1024L * 1024, 64L * 1024 * 1024, 1.hour)
 
   "format=arrow" should "stream the rows as Arrow IPC, the paging headers as trailers" in {
     val pages = budget()
@@ -1477,8 +1480,8 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
   }
 
   it should "release a body that is never read at maxStreamSec" in {
-    val fx = fixture(cfg = baseCfg.copy(maxStreamSec = 1))
-    val s  = streamedOf(okOf(rows(fx, "customer", "format=arrow")))
+    val fx        = fixture(cfg = baseCfg.copy(maxStreamSec = 1))
+    val s         = streamedOf(okOf(rows(fx, "customer", "format=arrow")))
     val unstarted = new AtomicInteger()
     s.unstarted.onRelease(IO(unstarted.incrementAndGet()).void)
     awaitClosed(fx, 2)
@@ -1959,9 +1962,15 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
   private def count(reg: io.micrometer.core.instrument.simple.SimpleMeterRegistry, tags: String*) =
     Option(reg.find("qod_data_edge_requests_total").tags(tags*).counter()).fold(0.0)(_.count())
 
-  private def aborts(reg: io.micrometer.core.instrument.simple.SimpleMeterRegistry, format: String) =
+  private def aborts(
+      reg: io.micrometer.core.instrument.simple.SimpleMeterRegistry,
+      format: String
+  ) =
     Option(
-      reg.find("qod_data_edge_stream_aborts_total").tags("route", "rows", "format", format).counter()
+      reg
+        .find("qod_data_edge_stream_aborts_total")
+        .tags("route", "rows", "format", format)
+        .counter()
     ).fold(0.0)(_.count())
 
   private def rejections(
@@ -1977,7 +1986,11 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     okOf(rows(fx, "customer"))
     okOf(rows(fx, "customer", "format=csv"))
     errOf(rows(fx, "ghost"))
-    errOf(fx.handlers.rows("acme", "acme_lake", "main", "c1", req(auth = List("Bearer nope"))).unsafeRunSync())
+    errOf(
+      fx.handlers
+        .rows("acme", "acme_lake", "main", "c1", req(auth = List("Bearer nope")))
+        .unsafeRunSync()
+    )
     okOf(fx.handlers.schemas("acme", "acme_lake", req()).unsafeRunSync())
     count(reg, "route", "rows", "format", "json", "status", "200") shouldBe 1.0
     count(reg, "route", "rows", "format", "csv", "status", "200") shouldBe 1.0
@@ -2052,8 +2065,8 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
 
   it should "count a Parquet body over its cap as a parquet_cap rejection" in {
     assumeParquet()
-    val reg   = meters()
-    val fx    = fixture(
+    val reg = meters()
+    val fx  = fixture(
       cfg = baseCfg.copy(maxConcurrentParquet = 1),
       metrics = new RestEdgeInstruments(reg)
     )
@@ -2064,4 +2077,106 @@ class RestEdgeHandlersSpec extends AnyFlatSpec with Matchers:
     count(reg, "route", "rows", "format", "none", "status", "429") shouldBe 1.0
     drain(first)
     count(reg, "route", "rows", "format", "parquet", "status", "200") shouldBe 1.0
+  }
+
+  // ---- the failed-auth throttle -----------------------------------------------------------------
+
+  private def rowsAs(fx: Fixture, token: String, client: String, table: String = "customer") =
+    fx.handlers
+      .rows("acme", "acme_lake", "main", table, req(auth = List(s"Bearer $token"), client = client))
+      .unsafeRunSync()
+
+  "the failed-auth throttle" should "answer 429 to a blocked client, valid token included, before any PAT lookup" in {
+    val reg = new io.micrometer.core.instrument.simple.SimpleMeterRegistry
+    val fx  = fixture(metrics = new RestEdgeInstruments(reg))
+    (1 to 20).foreach { i =>
+      withClue(s"failure $i")(
+        errOf(rowsAs(fx, "qod_pat_garbage", "198.51.100.9"))._1 shouldBe StatusCode.Unauthorized
+      )
+    }
+    // The 21st failure is one too many: it is answered 429 and blocks the client.
+    val blocked = errOf(rowsAs(fx, "qod_pat_garbage", "198.51.100.9"))
+    (blocked._1, blocked._3.error) shouldBe (StatusCode.TooManyRequests, "too_many_auth_failures")
+    header(blocked._2, "Retry-After") shouldBe Some("300")
+    val lookupsBefore = fx.patLookups.get
+    val valid         = errOf(rowsAs(fx, Token, "198.51.100.9"))
+    (valid._1, valid._3.error) shouldBe (StatusCode.TooManyRequests, "too_many_auth_failures")
+    header(valid._2, "Retry-After") shouldBe Some("300")
+    fx.patLookups.get shouldBe lookupsBefore
+    fx.calls shouldBe empty
+    reg.counter("qod_data_edge_rejections_total", "reason", "auth_failures").count() shouldBe 2.0
+    // Another client is untouched.
+    okOf(rowsAs(fx, Token, "198.51.100.10"))
+  }
+
+  it should "count the tenant and tools 403s as authentication failures" in {
+    val tools = fixture(TokenRestriction.Unrestricted.copy(tools = Some(Set("run_sql"))))
+    (1 to 20).foreach(_ => errOf(rowsAs(tools, Token, "c1"))._3.error shouldBe "forbidden")
+    errOf(rowsAs(tools, Token, "c1"))._3.error shouldBe "too_many_auth_failures"
+    val tenant = fixture()
+    (1 to 20).foreach(_ => errOf(rowsAs(tenant, OtherToken, "c1"))._3.error shouldBe "forbidden")
+    errOf(rowsAs(tenant, OtherToken, "c1"))._3.error shouldBe "too_many_auth_failures"
+  }
+
+  it should "count a refused OIDC bearer like a refused PAT" in {
+    val fx = fixture()
+    (1 to 20).foreach(_ =>
+      errOf(rowsAs(fx, "eyJhbGciOiJSUzI1NiJ9.e30.c2ln", "c1"))._1 shouldBe StatusCode.Unauthorized
+    )
+    errOf(rowsAs(fx, "eyJhbGciOiJSUzI1NiJ9.e30.c2ln", "c1"))._3.error shouldBe
+      "too_many_auth_failures"
+  }
+
+  it should "never throttle an authenticated principal's acl_denied, 404 or 400 floods" in {
+    val fx = fixture()
+    (1 to 30).foreach { _ =>
+      errOf(rowsAs(fx, Token, "c1", table = "ghost"))._3.error shouldBe "not_found"
+      errOf(
+        fx.handlers
+          .rows("acme", "acme_lake", "main", "customer", req("c_id=bogus.1", client = "c1"))
+          .unsafeRunSync()
+      )._3.error shouldBe "invalid_filter"
+      errOf(
+        fx.handlers
+          .rows("acme", "acme_lake", "main", "customer", req("pool=nope", client = "c1"))
+          .unsafeRunSync()
+      )._3.error shouldBe "not_found"
+    }
+    okOf(rowsAs(fx, Token, "c1"))
+    val denying: AtomicInteger => Responder = closes =>
+      sql =>
+        if sql.endsWith("LIMIT 0") then defaultResponder(closes, 1)(sql)
+        else IO.pure(Left(RouterFailure.AccessDenied("access denied: acme_lake.main.customer")))
+    val acl = fixture(respond = Some(denying))
+    (1 to 30).foreach(_ => errOf(rowsAs(acl, Token, "c1"))._3.error shouldBe "acl_denied")
+    errOf(rowsAs(acl, Token, "c1"))._3.error shouldBe "acl_denied"
+  }
+
+  it should "not reset its count on a success" in {
+    val fx = fixture()
+    (1 to 20).foreach(_ => errOf(rowsAs(fx, "qod_pat_garbage", "c1")))
+    okOf(rowsAs(fx, Token, "c1"))
+    errOf(rowsAs(fx, "qod_pat_garbage", "c1"))._3.error shouldBe "too_many_auth_failures"
+  }
+
+  it should "answer every other client's failing credential 401, however many clients fail" in {
+    val t  = new AuthThrottle(20, 60, 300, maxEntries = 100000, clock = () => 0L)
+    val fx = fixture(throttle = Some(t))
+    // A run spread over many keys blocks none of them, and never turns into 429 for the rest.
+    val statuses =
+      (1 to 200).map(i => errOf(rowsAs(fx, s"qod_pat_guess$i", s"10.0.${i / 250}.${i % 250}"))._1)
+    statuses.distinct shouldBe Vector(StatusCode.Unauthorized)
+    okOf(rowsAs(fx, Token, "c4"))
+  }
+
+  it should "use the throttle it is given, the one the routes check" in {
+    val t = new AuthThrottle(1, 60, 300, maxEntries = 100)
+    (1 to 2).foreach(_ => t.recordFailure("c9"))
+    val fx = fixture(throttle = Some(t))
+    errOf(rowsAs(fx, Token, "c9"))._3.error shouldBe "too_many_auth_failures"
+    fx.patLookups.get shouldBe 0
+    // Each route checks it.
+    errOf(
+      fx.handlers.schemas("acme", "acme_lake", req(client = "c9")).unsafeRunSync()
+    )._3.error shouldBe "too_many_auth_failures"
   }

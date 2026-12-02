@@ -182,6 +182,9 @@ object RestEdgeHandlers:
   *
   * Messages never carry a parameter value, node text never reaches a body or a WARN line (only the
   * DEBUG level holds it) and every denial of an object is the same 404 as its absence.
+  *
+  * An HTTP-layer resource control wraps authentication without touching the pipeline: the
+  * failed-auth throttle ([[AuthThrottle]], keyed by the client key [[RestEdgeRoutes]] resolved).
   */
 final class RestEdgeHandlers(
     cfg: RestEdgeConfig,
@@ -210,11 +213,18 @@ final class RestEdgeHandlers(
     /** The edge's Prometheus meters, shared with [[RestEdgeRoutes]], which records only what it
       * answers without a route.
       */
-    metrics: RestEdgeInstruments = RestEdgeInstruments.noop
+    metrics: RestEdgeInstruments = RestEdgeInstruments.noop,
+    /** The failed-auth throttle, the SAME instance [[RestEdgeRoutes]] checks before routing; one of
+      * its own when left out.
+      */
+    throttle: Option[AuthThrottle] = None
 ) extends LazyLogging:
 
   import RestEdgeHandlers.*
   import RestResponses.*
+
+  // Built from `cfg` when not given: a default parameter cannot refer to another one here.
+  private val authThrottle: AuthThrottle = throttle.getOrElse(AuthThrottle(cfg, _ => ()))
 
   // Probed once, at construction (boot): the host probe forks `mkfifo` and must never run on a
   // request's compute thread.
@@ -422,14 +432,41 @@ final class RestEdgeHandlers(
 
   /** On the blocking pool: the PAT store is a control-plane lookup, and a JWT's verification may
     * fetch the tenant provider's key set.
+    *
+    * A blocked client is answered 429 FIRST, before the header is parsed, the PAT store is asked or
+    * a JWT is verified: that work is the load the throttle exists to shed. [[RestEdgeRoutes]] has
+    * refused it already; this check covers a block placed while the request was on its way. Every
+    * authentication failure then counts against the client ([[authFailure]]).
     */
   private def authenticate(tenant: String, req: RestRequest): Step[RestPrincipal] =
-    for
-      p <- EitherT(
-        IO.blocking(RestAuth.authenticate(req.authorization, resolvePat, tenant, resolveOidc))
+    val attempt =
+      for
+        _ <- lift(
+          authThrottle.blockedFor(req.client).map(RestError.TooManyAuthFailures(_)).toLeft(())
+        )
+        p <- EitherT(
+          IO.blocking(RestAuth.authenticate(req.authorization, resolvePat, tenant, resolveOidc))
+        ).leftSemiflatMap(authFailure(req.client))
+        _ <- lift(RestAuth.admit(p, tenant)).leftSemiflatMap(authFailure(req.client))
+      yield p
+    attempt.leftSemiflatTap {
+      case _: RestError.TooManyAuthFailures =>
+        IO(metrics.rejection(RestEdgeInstruments.Rejection.AuthFailures))
+      case _ => IO.unit
+    }
+
+  /** Counts `e` against `client` when it is an authentication failure ([[AuthThrottle.counts]]).
+    * The failure that crosses the allowance is itself answered 429. A success is never recorded, so
+    * it resets nothing. On the blocking pool: the failure that places a block is audited, a
+    * synchronous control-plane write.
+    */
+  private def authFailure(client: String)(e: RestError): IO[RestError] =
+    if !AuthThrottle.counts(e) then IO.pure(e)
+    else
+      IO.blocking(
+        if authThrottle.recordFailure(client) then RestError.TooManyAuthFailures(cfg.authBlockSec)
+        else e
       )
-      _ <- lift(RestAuth.admit(p, tenant))
-    yield p
 
   /** Runs `body` under one slot of `limiter` for the principal, `(tenant, userId)` (for a PAT its
     * OWNER, never the token itself, so minting more tokens buys no extra slots); 429 when a cap is

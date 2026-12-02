@@ -31,6 +31,11 @@ import java.util.UUID
   * on the public side; the admin API, the console and `/mcp` stay behind it.
   *
   * What lives here, because it applies to the edge's requests and not to the manager's:
+  *   - the client key of the failed-auth throttle ([[AuthThrottle]]), resolved from the TCP peer
+  *     and, only behind `trustedProxies`, `X-Forwarded-For` ([[RestClientKey]]), handed to the
+  *     handlers as a request attribute; and the `429 too_many_auth_failures` (with `Retry-After`) a
+  *     blocked client gets on EVERY request under `/data/`, ahead of everything below, the CORS
+  *     preflight and the in-flight cap included: a blocked client costs no permit and no lookup;
   *   - the gates: `GET` only (405 otherwise), and a `GET` carrying `Content-Length > 0` or
   *     `Transfer-Encoding` is a 400 with `Connection: close`, its body never read (request desync);
   *   - at most `maxConcurrentRequests` requests being answered at once (from the gates to the
@@ -52,8 +57,9 @@ import java.util.UUID
   *     ahead of the gates and the in-flight cap, and the CORS headers on every response the edge
   *     gives, errors included. Nothing outside `/data/` ever carries them;
   *   - the metering ([[RestEdgeInstruments]]) of what is answered here without a route: a
-  *     preflight, a gate's refusal, the in-flight cap's 503 (also a rejection, `edge_busy`), an
-  *     unknown path's 404 and an escaped error's 500. A route's answer is the handlers' to meter.
+  *     preflight, a gate's refusal, the in-flight cap's 503 (also a rejection, `edge_busy`), a
+  *     blocked client's 429 (also a rejection, `auth_failures`), an unknown path's 404 and an
+  *     escaped error's 500. A route's answer is the handlers' to meter.
   *
   * Credentials are the handlers' ([[RestAuth]]): a PAT in `Authorization` only. The manager's
   * session cookie, static API key and Basic auth are never read here.
@@ -67,7 +73,11 @@ final class RestEdgeRoutes(
     /** The edge's Prometheus meters, shared with the handlers: the routes meter their own answers,
       * and this class only what it answers without a route, so no answer is counted twice.
       */
-    metrics: RestEdgeInstruments = RestEdgeInstruments.noop
+    metrics: RestEdgeInstruments = RestEdgeInstruments.noop,
+    /** The failed-auth throttle, the SAME instance the handlers record failures in; one of its own
+      * (that nothing records in, so it never blocks) when left out.
+      */
+    throttle: Option[AuthThrottle] = None
 ) extends LazyLogging:
 
   import RestEdgeRoutes.*
@@ -76,6 +86,10 @@ final class RestEdgeRoutes(
   private val tapirRoutes: HttpRoutes[IO] = Http4sServerInterpreter[IO]().toRoutes(endpoints)
 
   private val cors: RestCors = cfg.cors
+
+  // Built from `cfg` when not given: a default parameter cannot refer to another one here.
+  private val authThrottle: AuthThrottle = throttle.getOrElse(AuthThrottle(cfg, _ => ()))
+  private val trustedProxies             = cfg.trustedProxyCidrs
 
   private val inFlight: Semaphore[IO] =
     Semaphore[IO](cfg.maxConcurrentRequests.toLong).unsafeRunSync()
@@ -117,12 +131,17 @@ final class RestEdgeRoutes(
     )
 
   /** Meters an answer the edge gave without reaching a route (a route meters its own): `route` is
-    * `preflight` for a CORS preflight, else `none`; the in-flight cap's 503 also as a rejection.
+    * `preflight` for a CORS preflight, else `none`; a refusal of the in-flight cap or the throttle
+    * also as its `rejection`.
     */
-  private def answeredHere(resp: Response[IO], started: Long, route: String): IO[Response[IO]] =
+  private def answeredHere(
+      resp: Response[IO],
+      started: Long,
+      route: String,
+      rejection: Option[RestEdgeInstruments.Rejection] = None
+  ): IO[Response[IO]] =
     IO.monotonic.map { now =>
-      if resp.status == Status.ServiceUnavailable then
-        metrics.rejection(RestEdgeInstruments.Rejection.EdgeBusy)
+      rejection.foreach(metrics.rejection)
       metrics.request(route, NoFormat, resp.status.code, now.toNanos - started)
       resp
     }
@@ -144,18 +163,39 @@ final class RestEdgeRoutes(
           .putHeaders(Connection.close)
       )
 
+  /** The throttle key of a request: the TCP peer, or behind a trusted proxy the right-most
+    * untrusted `X-Forwarded-For` hop ([[RestClientKey]]).
+    */
+  private def clientOf(req: Request[IO]): String =
+    RestClientKey.keyOf(
+      req.remote.map(_.host.toInetAddress),
+      req.headers.get(ci"X-Forwarded-For").fold(Nil)(_.toList.map(_.value)),
+      trustedProxies
+    )
+
+  /** The 429 of a client blocked for failed authentication, with the seconds left on its block;
+    * None when it is not blocked.
+    */
+  private def blocked(client: String): Option[Response[IO]] =
+    authThrottle.blockedFor(client).map { left =>
+      val e = RestError.TooManyAuthFailures(left)
+      error(Status.TooManyRequests, e.code, e.message)
+        .putHeaders(Header.Raw(ci"Retry-After", left.toString))
+    }
+
   private def busy: Response[IO] =
     error(Status.ServiceUnavailable, RestError.Busy.code, RestError.Busy.message)
       .putHeaders(Header.Raw(ci"Retry-After", RestResponses.RetryAfterSec.toString))
 
-  /** One request the edge claims: request id, gates, in-flight cap, routes, headers; an escaped
-    * error is a decorated 500.
+  /** One request the edge claims: request id, throttle, preflight, gates, in-flight cap, routes,
+    * headers; an escaped error is a decorated 500.
     */
   private def serve(req0: Request[IO]): IO[Response[IO]] =
     IO.monotonic.flatMap(started => serve(req0, started.toNanos))
 
   private def serve(req0: Request[IO], started: Long): IO[Response[IO]] =
     val rid      = newRequestId()
+    val client   = clientOf(req0)
     val trailers = new RestTrailers
     val accept   = req0.headers.get(ci"Accept").map(_.toList.map(_.value).mkString(","))
     // `putHeaders` replaces: a client's own X-Request-Id never reaches the handlers.
@@ -163,24 +203,42 @@ final class RestEdgeRoutes(
       .removeHeader(ci"Accept")
       .putHeaders(Header.Raw(ci"X-Request-Id", rid))
       .withAttribute(RestEdgeEndpoints.TrailersAttribute, trailers)
+      .withAttribute(RestEdgeEndpoints.ClientAttribute, client)
     val req    = accept.fold(base)(a => base.withAttribute(RestEdgeEndpoints.AcceptAttribute, a))
     val origin = req0.headers.get(ci"Origin").map(_.head.value)
+    // A blocked client is refused first, whatever it asks: before the preflight, the gates and the
+    // in-flight cap, so it costs nothing at all. The handlers check again (a block may land while
+    // a request is on its way to them).
+    val refused = blocked(client)
     // A preflight is answered before the gates (it is an OPTIONS) and the in-flight cap: it costs
     // nothing and carries no credential.
-    val pre      = preflight(req, origin)
-    val answered = pre match
-      case Some(p) => answeredHere(decorate(p, rid), started, Preflight)
-      case None    =>
+    val pre      = if refused.isDefined then None else preflight(req, origin)
+    val answered = (refused, pre) match
+      case (Some(r), _) =>
+        answeredHere(
+          decorate(r, rid),
+          started,
+          NoRoute,
+          Some(RestEdgeInstruments.Rejection.AuthFailures)
+        )
+      case (None, Some(p)) => answeredHere(decorate(p, rid), started, Preflight)
+      case (None, None)    =>
         gate(req) match
-          case Some(refused) => answeredHere(decorate(refused, rid), started, NoRoute)
-          case None          =>
+          case Some(gated) => answeredHere(decorate(gated, rid), started, NoRoute)
+          case None        =>
             // The permit covers computing the response, never writing it: a body a broken
             // connection never pulls would otherwise hold its permit for good. A streamed body's
             // first bytes are pulled by the handler, so they are inside it.
             IO.uncancelable { poll =>
               inFlight.tryAcquire.flatMap {
-                case false => answeredHere(decorate(busy, rid), started, NoRoute)
-                case true  =>
+                case false =>
+                  answeredHere(
+                    decorate(busy, rid),
+                    started,
+                    NoRoute,
+                    Some(RestEdgeInstruments.Rejection.EdgeBusy)
+                  )
+                case true =>
                   poll(respond(req, rid, trailers, started)).guarantee(inFlight.release)
               }
             }
