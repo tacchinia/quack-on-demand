@@ -44,6 +44,13 @@ final class AuthThrottle(
     onBlock: String => Unit = _ => ()
 ):
 
+  // Each key keeps `failuresPerWindow + 1` instants: the bound keeps that array small (boot refuses
+  // a larger setting first, RestEdgeConfig.validate).
+  require(
+    failuresPerWindow >= 1 && failuresPerWindow <= RestEdgeConfig.MaxAuthFailuresPerWindow,
+    s"failuresPerWindow must be in 1..${RestEdgeConfig.MaxAuthFailuresPerWindow}"
+  )
+
   private val windowMs = windowSec * 1000L
   private val blockMs  = blockSec * 1000L
 
@@ -77,12 +84,16 @@ final class AuthThrottle(
   private val blocked = mutable.HashMap.empty[String, Long]
   private val byEnd   = mutable.TreeSet.empty[(Long, String)]
 
-  /** Seconds left on the key's block (rounded up, at least 1), or None when it is not blocked. */
+  /** Seconds left on the key's block (rounded up, at least 1), or None when it is not blocked. Runs
+    * on every request under `/data/`, on a compute thread: it drops at most
+    * [[AuthThrottle.ExpiriesPerCall]] ended blocks, so its hold on the lock is bounded whatever the
+    * number of blocks ending together, and reads a block that ended but is still stored as none.
+    */
   def blockedFor(key: String): Option[Int] =
     val now = clock()
     blocked.synchronized {
       expire(now)
-      blocked.get(key).map(end => math.max(1L, (end - now + 999) / 1000).toInt)
+      blocked.get(key).filter(_ > now).map(end => math.max(1L, (end - now + 999) / 1000).toInt)
     }
 
   /** Counts one authentication failure of `key`; true when this very failure blocked it. A key that
@@ -102,7 +113,14 @@ final class AuthThrottle(
       blocked
 
   /** Keys blocked right now. */
-  def blockedCount: Int = blocked.synchronized { expire(clock()); blocked.size }
+  def blockedCount: Int = blocked.synchronized {
+    val now = clock()
+    expire(now)
+    blocked.valuesIterator.count(_ > now)
+  }
+
+  /** Blocks stored, ended ones not yet dropped included (a spec's view of the bound). */
+  private[rest] def storedBlocks: Int = blocked.synchronized(blocked.size)
 
   private[rest] def counterEntries: Long = counters.estimatedSize()
 
@@ -112,7 +130,9 @@ final class AuthThrottle(
   /** Blocks `key` from `now` unless it already is; true when this call placed the block. */
   private def block(key: String, now: Long): Boolean = blocked.synchronized {
     expire(now)
-    !blocked.contains(key) && {
+    !blocked.get(key).exists(_ > now) && {
+      // An ended block of this key not yet dropped gives way to the new one.
+      blocked.remove(key).foreach(end => byEnd.remove((end, key)))
       if blocked.size >= maxEntries then
         byEnd.headOption.foreach { first =>
           byEnd.remove(first)
@@ -124,14 +144,26 @@ final class AuthThrottle(
     }
   }
 
-  /** Drops every block that has ended; the caller holds `blocked`'s lock. */
+  /** Drops at most [[AuthThrottle.ExpiriesPerCall]] of the blocks that have ended, earliest first;
+    * the caller holds `blocked`'s lock. Every call drops up to that many while placing at most one,
+    * so ended blocks never pile up: they are dropped as fast as they could ever be placed, and the
+    * map's cap holds meanwhile.
+    */
   private def expire(now: Long): Unit =
-    while byEnd.headOption.exists(_._1 <= now) do
+    var left = AuthThrottle.ExpiriesPerCall
+    while left > 0 && byEnd.headOption.exists(_._1 <= now) do
       val first = byEnd.head
       byEnd.remove(first)
       blocked.remove(first._2)
+      left -= 1
 
 object AuthThrottle extends LazyLogging:
+
+  /** Most ended blocks one call drops ([[AuthThrottle.blockedFor]] and the rest): a bound on the
+    * time a request's check holds the throttle's lock, even when a whole run of blocks ends at
+    * once.
+    */
+  private[rest] val ExpiriesPerCall = 32
 
   /** The throttle the `quack-data-edge` block configures. */
   def apply(cfg: RestEdgeConfig, onBlock: String => Unit): AuthThrottle =
