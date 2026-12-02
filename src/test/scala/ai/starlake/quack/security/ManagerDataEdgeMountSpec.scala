@@ -30,11 +30,10 @@ class ManagerDataEdgeMountSpec extends AnyFlatSpec with Matchers with SecurityHt
   /** A canned `/rows` that names itself, over the real endpoint definitions. */
   private val edge = new RestEdgeRoutes(
     cfg,
-    List(RestEdgeEndpoints.readRows.serverLogic { _ =>
+    List(RestEdgeEndpoints.readRows.serverLogic { case (_, _, _, _, req) =>
       val ok =
         RestOk(List(Header("Content-Type", "application/json")), BodyBytes.of("""["edge"]"""))
-      val length = Header("Content-Length", ok.bytes.length.toString)
-      IO.pure(Right((ok.headers :+ length, ok.bytes.buffer)))
+      IO.pure(RestEdgeRoutes.toTapir(req)(Right(ok)))
     })
   )
 

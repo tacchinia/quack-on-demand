@@ -94,8 +94,10 @@ object RestResultEncoder:
       maxBytes: Long = Long.MaxValue,
       deadline: Option[Deadline] = None
   ): Encoded = format match
-    case RestFormat.Json => json(reader, maxRows, maxBytes, deadline)
-    case RestFormat.Csv  => csv(reader, maxRows, maxBytes, deadline)
+    case RestFormat.Json  => json(reader, maxRows, maxBytes, deadline)
+    case RestFormat.Csv   => csv(reader, maxRows, maxBytes, deadline)
+    case RestFormat.Arrow =>
+      throw new IllegalArgumentException(s"$format is streamed, never encoded here")
 
   def json(
       reader: ArrowReader,

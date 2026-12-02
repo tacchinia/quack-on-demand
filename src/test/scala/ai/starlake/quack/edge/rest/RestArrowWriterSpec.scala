@@ -1,0 +1,148 @@
+package ai.starlake.quack.edge.rest
+
+import org.apache.arrow.vector.ipc.ArrowStreamReader
+import org.apache.arrow.vector.{IntVector, VarCharVector}
+import org.apache.arrow.vector.dictionary.DictionaryEncoder
+import org.scalatest.flatspec.AnyFlatSpec
+import org.scalatest.matchers.should.Matchers
+
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
+import scala.util.Random
+
+/** Arrow IPC re-framing of a query result: what a client reads back is the source's rows up to the
+  * cap, in order, with their types and dictionaries, and the writer reports what it cut. The source
+  * readers are plain Arrow IPC streams ([[PureArrow]]), 1024 rows per batch.
+  */
+class RestArrowWriterSpec extends AnyFlatSpec with Matchers:
+
+  /** Everything the writer produces, start to end. */
+  private def written(w: RestArrowWriter): Array[Byte] =
+    val out = new ByteArrayOutputStream()
+    out.write(w.start())
+    var next = w.next()
+    while next.isDefined do
+      out.write(next.get)
+      next = w.next()
+    out.toByteArray
+
+  private def write(rows: Int, maxRows: Int, maxBytes: Long = Long.MaxValue) =
+    val source = PureArrow.reader(rows)
+    val w      = new RestArrowWriter(source, maxRows, maxBytes)
+    try (written(w), w.rows, w.more)
+    finally
+      w.close()
+      source.close()
+
+  private lazy val batch = PureArrow.batchBytes()
+
+  "the writer" should "stream every row of a result under the cap, batch by batch" in {
+    val (bytes, rows, more) = write(2500, maxRows = 10000)
+    val (got, batches)      = PureArrow.ids(bytes)
+    got shouldBe (0 until 2500).toVector
+    batches shouldBe 3
+    (rows, more) shouldBe (2500L, false)
+  }
+
+  it should "slice the batch that crosses the cap and report the cut" in {
+    val (bytes, rows, more) = write(2500, maxRows = 1500)
+    PureArrow.ids(bytes)._1 shouldBe (0 until 1500).toVector
+    (rows, more) shouldBe (1500L, true)
+  }
+
+  it should "report the cut when the cap falls exactly on a batch boundary" in {
+    write(2049, maxRows = 2048) match
+      case (bytes, rows, more) =>
+        PureArrow.ids(bytes)._1.size shouldBe 2048
+        (rows, more) shouldBe (2048L, true)
+    write(2048, maxRows = 2048) match
+      case (_, rows, more) => (rows, more) shouldBe (2048L, false)
+  }
+
+  it should "write a valid stream with the schema and no batch for an empty result" in {
+    val (bytes, rows, more) = write(0, maxRows = 10)
+    PureArrow.ids(bytes) shouldBe (Vector.empty, 0)
+    (rows, more) shouldBe (0L, false)
+  }
+
+  it should "raise past maxBytes with rows left, never writing the end-of-stream marker" in {
+    val source = PureArrow.reader(5000)
+    val w      = new RestArrowWriter(source, 10000, batch)
+    try
+      // The first batch reaches the cap; the cap stops what follows it, by failing.
+      val first = w.start()
+      first.length should be > 0
+      a[CappedArrowReader.ByteCapReached] should be thrownBy w.next()
+      (w.rows, w.more, w.cut) shouldBe (1024L, true, true)
+    finally
+      w.close()
+      source.close()
+  }
+
+  it should "raise from start when the first batch alone is bigger than maxBytes" in {
+    val source = PureArrow.reader(5000)
+    val w      = new RestArrowWriter(source, 10000, batch - 1)
+    try
+      a[CappedArrowReader.ByteCapReached] should be thrownBy w.start()
+      (w.rows, w.cut) shouldBe (0L, true)
+    finally
+      w.close()
+      source.close()
+  }
+
+  it should "end cleanly when the byte cap is reached by the last batch" in {
+    val source = PureArrow.reader(1024)
+    val w      = new RestArrowWriter(source, 10000, batch)
+    try
+      PureArrow.ids(written(w))._1 shouldBe (0 until 1024).toVector
+      (w.rows, w.more, w.cut) shouldBe (1024L, false, false)
+    finally
+      w.close()
+      source.close()
+  }
+
+  it should "keep a dictionary-encoded column readable, its dictionary written" in {
+    val source = PureArrow.reader(2100, dictionary = true)
+    val w      = new RestArrowWriter(source, 3000)
+    val bytes  =
+      try
+        val b = written(w)
+        w.rows shouldBe 2100L
+        b
+      finally
+        w.close()
+        source.close()
+    val r = new ArrowStreamReader(new ByteArrayInputStream(bytes), PureArrow.allocator)
+    try
+      val seen = Vector.newBuilder[(Int, String)]
+      while r.loadNextBatch() do
+        val root    = r.getVectorSchemaRoot
+        val encoded = root.getVector("colour")
+        val dict    = r.lookup(encoded.getField.getDictionary.getId)
+        val decoded = DictionaryEncoder.decode(encoded, dict).asInstanceOf[VarCharVector]
+        try
+          val n = root.getVector("id").asInstanceOf[IntVector]
+          (0 until root.getRowCount).foreach(i =>
+            seen += ((n.get(i), decoded.getObject(i).toString))
+          )
+        finally decoded.close()
+      val all = seen.result()
+      all.size shouldBe 2100
+      all.foreach((n, c) => c shouldBe PureArrow.Colours(n % 3))
+    finally r.close()
+  }
+
+  "random sizes and caps" should "always yield min(size, cap) rows in order and a correct cut" in {
+    val seed = System.nanoTime()
+    info(s"seed=$seed")
+    val rnd = new Random(seed)
+    (1 to 25).foreach { _ =>
+      val size                = rnd.nextInt(4000)
+      val cap                 = 1 + rnd.nextInt(4000)
+      val (bytes, rows, more) = write(size, cap)
+      withClue(s"seed=$seed size=$size cap=$cap: ") {
+        PureArrow.ids(bytes)._1 shouldBe (0 until math.min(size, cap)).toVector
+        rows shouldBe math.min(size, cap).toLong
+        more shouldBe (size > cap)
+      }
+    }
+  }
