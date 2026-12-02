@@ -11,10 +11,13 @@ import java.net.{Inet6Address, InetAddress}
   * `trustedProxies`: it is then walked from the RIGHT, since every trusted proxy appends the
   * address it saw, and the first hop that is not itself a trusted proxy is the client; anything
   * left of it is whatever the client chose to send, and is never read. When every hop is trusted
-  * the left-most one is taken. A port a proxy appended (`a.b.c.d:port`, `[v6]:port`) is dropped. A
-  * header that is empty, or holds on the way a hop that is not an address (`unknown`, a host name,
-  * anything malformed), falls back to the peer: that hop is never the client, and what lies left of
-  * it is untrusted. A client outside the trusted set therefore can never choose its key.
+  * the left-most one is taken: a client inside a trusted range writes that hop itself, so it can
+  * pick any key, another client's included, and get that client blocked. `trustedProxies` must
+  * therefore list only the proxies' own addresses, never a range clients connect from. A port a
+  * proxy appended (`a.b.c.d:port`, `[v6]:port`) is dropped. A header that is empty, or holds on the
+  * way a hop that is not an address (`unknown`, a host name, anything malformed), falls back to the
+  * peer: that hop is never the client, and what lies left of it is untrusted. A client outside the
+  * trusted set therefore can never choose its key.
   *
   * Without `trustedProxies`, a load balancer in front of the edge is the peer of every request, so
   * all its clients share one key: one client's bad tokens then block everyone behind it.
@@ -36,6 +39,10 @@ object RestClientKey:
     * handed to the handlers without the routes).
     */
   val Unknown = "unknown"
+
+  /** Whether `peer` is one of the trusted proxies, whose `X-Forwarded-For` is read. */
+  def trusts(trusted: List[Cidr], peer: InetAddress): Boolean =
+    Cidr.anyContains(trusted, normalise(peer))
 
   /** The throttle key of one request. */
   def keyOf(peer: Option[InetAddress], forwardedFor: List[String], trusted: List[Cidr]): String =
