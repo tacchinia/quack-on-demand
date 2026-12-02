@@ -7,6 +7,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
+import scala.collection.mutable.ListBuffer
 import scala.util.Random
 
 /** Arrow IPC re-framing of a query result: what a client reads back is the source's rows up to the
@@ -18,10 +19,10 @@ class RestArrowWriterSpec extends AnyFlatSpec with Matchers:
   /** Everything the writer produces, start to end. */
   private def written(w: RestArrowWriter): Array[Byte] =
     val out = new ByteArrayOutputStream()
-    out.write(w.start())
+    w.start().foreach(out.write)
     var next = w.next()
     while next.isDefined do
-      out.write(next.get)
+      next.get.foreach(out.write)
       next = w.next()
     out.toByteArray
 
@@ -70,7 +71,7 @@ class RestArrowWriterSpec extends AnyFlatSpec with Matchers:
     try
       // The first batch reaches the cap; the cap stops what follows it, by failing.
       val first = w.start()
-      first.length should be > 0
+      first.map(_.length).sum should be > 0
       a[CappedArrowReader.ByteCapReached] should be thrownBy w.next()
       (w.rows, w.more, w.cut) shouldBe (1024L, true, true)
     finally
@@ -145,4 +146,59 @@ class RestArrowWriterSpec extends AnyFlatSpec with Matchers:
         more shouldBe (size > cap)
       }
     }
+  }
+
+  "the sink" should "hold one batch's bytes at most, never a buffer grown ahead of need or a copy" in {
+    // Large batches: the 8 KiB staging array is noise beside them.
+    val big   = PureArrow.batchBytes(20000)
+    val cap   = big
+    val src   = PureArrow.reader(100000, batchRows = 20000)
+    val w     = new RestArrowWriter(src, 1000000, cap)
+    val sizes = ListBuffer.empty[Long]
+    try
+      sizes += w.start().map(_.length.toLong).sum
+      a[CappedArrowReader.ByteCapReached] should be thrownBy {
+        var next = w.next()
+        while next.isDefined do
+          sizes += next.get.map(_.length.toLong).sum
+          next = w.next()
+      }
+      // What a step hands out is one batch and its framing, and the sink, which keeps nothing
+      // between steps, never held more than that: with the step before it still being written to
+      // the socket, the page stays within twice the cap.
+      sizes.foreach(_ should be <= cap + 4096)
+      w.peakHeld should be <= cap + 16 * 1024
+      (w.peakHeld + sizes.max) should be <= 2 * cap + 32 * 1024
+    finally
+      w.close()
+      src.close()
+  }
+
+  it should "count dictionary batches and framing against the byte cap" in {
+    // The bodies of the source's batches (they grow: later ids have longer names).
+    val bodies =
+      val r = PureArrow.reader(5000, dictionary = true)
+      try
+        Iterator
+          .continually(r.loadNextBatch())
+          .takeWhile(identity)
+          .map { _ =>
+            val b = new org.apache.arrow.vector.VectorUnloader(r.getVectorSchemaRoot).getRecordBatch
+            try b.computeBodyLength()
+            finally b.close()
+          }
+          .toList
+      finally r.close()
+    // A cap one byte past the first two batches' bodies: only the schema, the dictionary batch and
+    // the framing written with them reach it, so the stream stops after two batches, not three.
+    val src = PureArrow.reader(5000, dictionary = true)
+    val w   = new RestArrowWriter(src, 10000, bodies(0) + bodies(1) + 1)
+    try
+      w.start()
+      w.next() should not be empty
+      a[CappedArrowReader.ByteCapReached] should be thrownBy w.next()
+      w.rows shouldBe 2048L
+    finally
+      w.close()
+      src.close()
   }

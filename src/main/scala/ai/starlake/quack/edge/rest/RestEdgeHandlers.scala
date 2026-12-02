@@ -99,11 +99,13 @@ object RestEdgeHandlers:
               }
               .map { first =>
                 new RowEncoder:
-                  def bytes = fs2.Stream.chunk(fs2.Chunk.array(first)) ++
+                  // Each array as a chunk of its own: a chunk Ember writes as it is, uncopied.
+                  def bytes = (fs2.Stream.emit(first) ++
                     fs2.Stream
                       .repeatEval(IO.uncancelable(p => reads(p)(w.next())))
-                      .unNoneTerminate
-                      .flatMap(b => fs2.Stream.chunk(fs2.Chunk.array(b)))
+                      .unNoneTerminate)
+                    .flatMap(fs2.Stream.emits(_))
+                    .flatMap(b => fs2.Stream.chunk(fs2.Chunk.array(b)))
                   def rows  = w.rows
                   def more  = w.more
                   def cut   = w.cut

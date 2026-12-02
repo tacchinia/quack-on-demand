@@ -54,6 +54,8 @@ final class CappedArrowReader private (
   @volatile private var sent   = 0L
   @volatile private var extra  = false
   @volatile private var budget = false
+  // Bytes a writer reports beyond the batches' bodies ([[charge]]).
+  @volatile private var overhead = 0L
 
   // `close` may come from another thread than the reads: DuckDB's release of the exported stream,
   // a teardown. It must not release `out` under a read still loading into it, so it marks the
@@ -74,6 +76,12 @@ final class CappedArrowReader private (
 
   /** Arrow data handed out so far, in bytes (the batches' body lengths). */
   def bytes: Long = sent
+
+  /** Counts `n` more bytes against the byte cap: what a writer put in the body beside the batches'
+    * own bodies (dictionary batches, the messages' framing). Checked at the next batch boundary,
+    * like the batches; from the thread that reads.
+    */
+  private[rest] def charge(n: Long): Unit = overhead += n
 
   /** Whether `inner` held a row past the cap. Final once [[loadNextBatch]] returned false. */
   def more: Boolean = extra
@@ -130,7 +138,7 @@ final class CappedArrowReader private (
       // At the cap: one look at what is left, then the stream is over.
       if !extra then extra = hasAnotherRow
       false
-    else if sent >= maxBytes then
+    else if sent + overhead >= maxBytes then
       // At the byte cap: the same one look, so a page that merely ends here is not a cut.
       budget = hasAnotherRow
       if budget then throw new CappedArrowReader.ByteCapReached
